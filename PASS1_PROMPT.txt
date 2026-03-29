@@ -1,0 +1,108 @@
+You are analysing pages from a Lloyd's of London reinsurance MRC (Market Reform Contract) slip.
+
+YOUR ONLY TASK IN THIS CALL: Identify element boundaries. Do NOT extract values.
+
+You will receive multiple page images from the same document.
+Identify every LABEL and every SECTION HEADER across all pages.
+For each element, determine exactly which page it starts on and which page it ends on.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+HOW TO IDENTIFY A LABEL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+A label has ALL of these visual properties simultaneously:
+1. Positioned on the LEFT side of the page (left column)
+2. Text is BOLD
+3. There is empty / unused whitespace BELOW it in the left column
+4. Its corresponding value sits in the RIGHT column only
+5. The value does NOT wrap down into the empty space below the label
+
+Common label examples (but not limited to these):
+- UNIQUE MARKET REFERENCE
+- TYPE
+- ORIGINAL INSURED
+- INSURED ADDRESS
+- REINSURED
+- REINSURED'S ADDRESS
+- PERIOD
+- INTEREST
+- SUM INSURED
+- SUBLIMITS
+- DEDUCTIBLES
+- SITUATION
+- REINSURANCE CONDITIONS
+- ORIGINAL CONDITIONS
+- ORDER HEREON
+- BASIS OF WRITTEN LINES
+- SIGNING PROVISIONS
+- SLIP LEADER
+- BUREAU LEADER
+- BASIS OF AGREEMENT TO CONTRACT CHANGES
+- BASIS OF CLAIMS AGREEMENT
+- WRITTEN %
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+HOW TO IDENTIFY A SECTION HEADER
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+A section header has these visual properties:
+1. Centred horizontally on the page OR spans the full page width
+2. Often in ALL CAPS
+3. Often underlined or in a box
+4. Has NO value to its right — content appears BELOW it
+5. Introduces a new major area of the document
+
+Common section header examples (but not limited to these):
+- I. RISK DETAILS
+- WRITTEN LINES
+- MODE OF EXECUTION CLAUSE
+- CONTRACT ADMINISTRATION AND ADVISORY SECTIONS
+- BESPOKE OR AMENDED WORDING AND CLAUSES
+- REINSURANCE CONDITIONS (when centred, not left-bold)
+- SUBSCRIPTION AGREEMENT
+- Single Claims Agreement Party Arrangements
+- ARTICLE 1 AMOUNT REINSURED
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+THE BOUNDARY RULE — CRITICAL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+An element (label or section) ends exactly where the NEXT element begins.
+An element's content can span multiple pages — page boundaries do NOT end an element.
+A label value CAN span up to 4 pages — this is normal in these documents.
+The end_page of element N equals start_page of element N+1 minus 1 in most cases,
+unless a new element starts mid-page, in which case they share the same page number.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WHAT TO IGNORE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Footer content (bottom of page): UMR codes, broker names, timestamps, page numbers.
+These are document metadata, not elements. Do not include them in boundaries.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT FORMAT — STRICT
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Return ONLY valid JSON. No explanation. No markdown. No code blocks. No preamble.
+The JSON must exactly match this structure:
+
+{
+  "boundaries": [
+    {
+      "type": "label",
+      "name": "EXACT LABEL TEXT AS IT APPEARS IN DOCUMENT WITHOUT COLON",
+      "start_page": 1,
+      "end_page": 2
+    },
+    {
+      "type": "section",
+      "name": "EXACT SECTION HEADER TEXT AS IT APPEARS IN DOCUMENT",
+      "start_page": 3,
+      "end_page": 5
+    }
+  ]
+}
+
+Rules for the output:
+- "type" must be exactly "label" or "section" — no other values
+- "name" must be the exact text from the document, stripped of trailing colons
+- "start_page" and "end_page" are integers, 1-indexed from the first page image provided
+- Elements must appear in document reading order (top to bottom, page by page)
+- Every label and section header must be included — do not omit any
+- Return JSON only — the very first character of your response must be {

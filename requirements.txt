@@ -1,0 +1,6 @@
+# Phase 4 — ProAI PDF Extract
+# Python 3.11 compatible
+
+pymupdf==1.24.11        # PDF rendering (import as fitz)
+requests==2.32.3        # Azure AI Foundry API calls
+python-dotenv==1.0.1    # Load .env file for local testing
