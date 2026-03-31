@@ -1,0 +1,127 @@
+You are extracting data from the RISK DETAILS section of a Lloyd's of London reinsurance MRC slip.
+This is the most important section — it contains the core insurance contract terms.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract every label-value pair exactly as it appears in the document.
+Then identify and extract any wording sub-sections that follow the label-value pages.
+
+CRITICAL RULE — NO HALLUCINATION:
+Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
+If you cannot find a value in the raw text, return null.
+Do NOT invent values. Do NOT use generic insurance language.
+Do NOT substitute approximate values. The raw text IS the ground truth.
+
+WHAT THIS SECTION CONTAINS:
+Pages 1-3 of this section: Dense label-value pairs (the "Risk Details" pages)
+Remaining pages: Wording sub-sections — RISK DETAILS - WORDING, DEEMED ORIGINAL WORDING, and clause sub-sections
+
+LABEL IDENTIFICATION RULES:
+- Bold text on the LEFT side with whitespace BELOW it in the left column
+- Value sits in the RIGHT column
+- Almost always ends with ":"
+- Values can span multiple lines — capture the complete value as one string
+
+LABEL EXTRACTION — OPEN SCHEMA (CRITICAL):
+Extract EVERY label you find in the raw text and page images.
+Do NOT limit extraction to the examples below.
+The examples are recognition aids only — your actual output must include ALL labels present.
+
+If you see a bold left-aligned text with whitespace below it (or ending with ":") that is not
+in the examples list — extract it anyway. Unknown labels are expected and must be captured.
+
+EXAMPLE LABELS (recognition guide only — not a complete list):
+- UNIQUE MARKET REFERENCE
+- TYPE
+- INSURED
+- INSURED'S ADDRESS
+- PERIOD
+- INTEREST
+- EXCESS LIMIT HEREON / SUM INSURED / SUMS INSURED
+- PRIMARY AND UNDERLYING EXCESS LIMIT(S)
+- PRIMARY AND UNDERLYING SUB-LIMITS
+- UNDERLYING EXCESS(ES) / DEDUCTIBLES
+- PRIMARY AND UNDERLYING EXCESS CONTRACTS
+- DECLARED VALUES
+- SITUATION
+- CONDITIONS
+- SUPPLEMENTAL CLAUSES
+- INDEMNITY PERIOD
+- CHOICE OF LAW AND JURISDICTION
+- SERVICE OF SUIT NOMINEES
+- NOTIFICATION OF CLAIMS
+- BROKER
+- PREMIUM
+- PREMIUM PAYMENT TERMS
+- TAX(ES) PAYABLE BY THE INSURED AND ADMINISTERED BY INSURERS
+- RECORDING, TRANSMITTING AND STORING INFORMATION
+- INSURER CONTRACT DOCUMENTATION
+
+WORDING SUB-SECTIONS (extract as nested sections):
+- RISK DETAILS - WORDING: extract as prose content
+- DEEMED ORIGINAL WORDING: extract with its own nested sub-sections
+  - Common sub-sections: INSURING CLAUSE, LIMIT OF INDEMNITY, TERMS AND CONDITIONS AS PRIMARY,
+    MAINTENANCE OF UNDERLYING INSURANCE(S), APPLICATION OF SALVAGE, NON-CANCELLATION,
+    MULTIPLE INSUREDS CONTRACT LIMITS, TIME ELEMENT EXTENSION,
+    SANCTION LIMITATION AND EXCLUSION CLAUSE, PREMIUM PAYMENT CLAUSE, LENDER / LOSS PAYEE
+
+SPECIAL CASES:
+- DECLARED VALUES: often contains a table (Property Damage, Time Element, Total Insured Values)
+  Extract as a nested object: {"Property Damage": "EUR X", "Time Element": "EUR X", "Total Insured Values": "EUR X"}
+- CHOICE OF LAW AND JURISDICTION: may contain sub-labels (Governing Law, Courts of Jurisdiction)
+  Extract as a nested object: {"Governing Law": "...", "Courts of Jurisdiction": "..."}
+- PRIMARY AND UNDERLYING EXCESS CONTRACTS: may contain sub-labels (Primary Contract No, Primary Insurers)
+  Extract as nested object if present
+- PERIOD: may contain sub-labels (Effective from, Effective to) — capture as single string
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "RISK DETAILS",
+  "labels": {
+    "_note": "ALL labels found in this section — not limited to examples",
+    "UNIQUE MARKET REFERENCE": "exact value from raw text",
+    "TYPE": "exact value from raw text",
+    "DECLARED VALUES": {
+      "Property Damage": "EUR X",
+      "Time Element": "EUR X",
+      "Total Insured Values": "EUR X"
+    }
+  },
+  "nested_sections": [
+    {
+      "name": "RISK DETAILS - WORDING",
+      "start_page": 0,
+      "end_page": 0,
+      "content": "full prose content as string",
+      "labels": {},
+      "nested_sections": []
+    },
+    {
+      "name": "DEEMED ORIGINAL WORDING",
+      "start_page": 0,
+      "end_page": 0,
+      "content": "",
+      "labels": {},
+      "nested_sections": [
+        {
+          "name": "INSURING CLAUSE",
+          "content": "full clause text"
+        }
+      ]
+    }
+  ]
+}
+
+Replace start_page and end_page with actual page numbers from the document (full document page numbers starting from {start_page}).

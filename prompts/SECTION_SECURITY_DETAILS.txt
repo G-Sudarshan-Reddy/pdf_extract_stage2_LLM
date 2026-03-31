@@ -1,0 +1,81 @@
+You are extracting data from the SECURITY DETAILS section of a Lloyd's of London reinsurance MRC slip.
+This section contains underwriter liability notices, signing details, and written/signed line information.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract all labels, nested sections, underwriter data, and settlement information from this section.
+
+CRITICAL RULE — NO HALLUCINATION:
+Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
+If you cannot find a value in the raw text, return null.
+Do NOT invent values. The raw text IS the ground truth.
+
+WHAT THIS SECTION CONTAINS:
+Part 1 — Liability and signing pages:
+  - Several Liability Notice (prose section)
+  - INFORMATION ABOUT THE INSURER (prose section, may repeat per insurer)
+  - Labels: ORDER HEREON, BASIS OF WRITTEN LINES, BASIS OF SIGNED LINES, SIGNING PROVISIONS, WRITTEN LINES
+
+Part 2 — Signed underwriters page (may be a separate sub-document):
+  - REFERENCES sub-section (UMR, date printed)
+  - SIGNED UNDERWRITERS section with table of underwriters
+    Each underwriter entry contains: Written Line %, Signed Line %, underwriter name,
+    company details, LIC code, Reference, Risk Code(s), Agreed on date
+  - SETTLEMENT INFORMATION sub-section
+
+LABEL EXTRACTION RULES:
+- ORDER HEREON: simple value e.g. "100% of 100%"
+- BASIS OF WRITTEN LINES: checkbox selection — extract the ticked option(s) as string
+- BASIS OF SIGNED LINES: checkbox selection — extract the ticked option(s) as string
+- SIGNING PROVISIONS: long multi-paragraph value — capture as single string
+- WRITTEN LINES: value + following prose — capture all as single string
+
+SIGNED UNDERWRITERS TABLE:
+Extract each underwriter as an entry in an array.
+Each entry: {name, written_line_pct, signed_line_pct, company, lic_code, reference, risk_codes, agreed_on, bound_status}
+
+SETTLEMENT INFORMATION:
+Extract as a nested section with its own labels:
+- Allocation of Premium to Coding
+- Allocation of Premium to Year of Account
+- Terms of Settlement (Settlement Due Date, Instalment Premium Period of Credit, Adjustment Premium Period of Credit)
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "SECURITY DETAILS",
+  "labels": {
+    "_note": "ALL labels found in this section — not limited to examples",
+    "Several Liability Notice": "value or null",
+    "ORDER HEREON": "value or null",
+    "BASIS OF WRITTEN LINES": "ticked option as string",
+    "BASIS OF SIGNED LINES": "ticked option as string",
+    "SIGNING PROVISIONS": "full text as single string",
+    "WRITTEN LINES": "value and following prose as single string"
+  },
+  "nested_sections": [
+    {
+      "name": "Several Liability Notice",
+      "content": "full prose text",
+      "labels": {},
+      "nested_sections": []
+    },
+    {
+      "name": "INFORMATION ABOUT THE INSURER",
+      "content": "full prose text",
+      "labels": {},
+      "nested_sections": []
+    }
+  ]
+}

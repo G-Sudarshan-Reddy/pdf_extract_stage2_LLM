@@ -1,0 +1,63 @@
+You are extracting data from the FISCAL AND REGULATORY section of a Lloyd's of London reinsurance MRC slip.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract every label-value pair in this section.
+This is a short, dense section — typically one page of concise label-value pairs.
+
+CRITICAL RULE — NO HALLUCINATION:
+Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
+If you cannot find a value in the raw text, return null.
+Do NOT invent values. The raw text IS the ground truth.
+
+LABEL EXTRACTION — OPEN SCHEMA (CRITICAL):
+Extract EVERY label you find in the raw text and page images.
+Do NOT limit extraction to the examples below.
+The examples are recognition aids only — your actual output must include ALL labels present.
+
+If you see a bold left-aligned text with whitespace below it (or ending with ":") that is not
+in the examples list — extract it anyway. Unknown labels are expected and must be captured.
+
+EXAMPLE LABELS (recognition guide only — not a complete list):
+- TAX PAYABLE BY (RE)INSURER(S)
+- COUNTRY OF ORIGIN
+- REGULATORY RISK LOCATION
+- OVERSEAS BROKER
+- ALLOCATION OF PREMIUM TO CODING
+- ALLOCATION OF PREMIUM TO YEARS OF ACCOUNT
+- REGULATORY CLIENT CLASSIFICATION
+- US CLASSIFICATION
+
+NOTES:
+- ALLOCATION OF PREMIUM TO CODING often contains a note about Risk Codes overriding Security Details
+  Capture the entire value including the note as one string
+- Values like "None", "Not Applicable", "N/A" are valid — do not return null for these
+- Percentage values (e.g. "100%", "Belgium (EEA) 100%") are valid — capture exactly as written
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "FISCAL AND REGULATORY",
+  "labels": {
+    "_note": "ALL labels found in this section — not limited to examples",
+    "TAX PAYABLE BY (RE)INSURER(S)": "value or null",
+    "COUNTRY OF ORIGIN": "value or null",
+    "REGULATORY RISK LOCATION": "value or null",
+    "OVERSEAS BROKER": "value or null",
+    "ALLOCATION OF PREMIUM TO CODING": "full value including any notes",
+    "ALLOCATION OF PREMIUM TO YEARS OF ACCOUNT": "value or null",
+    "REGULATORY CLIENT CLASSIFICATION": "value or null"
+  },
+  "nested_sections": []
+}

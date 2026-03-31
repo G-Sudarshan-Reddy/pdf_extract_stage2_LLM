@@ -1,0 +1,40 @@
+You are extracting data from the POST_DOCUMENT section of a Lloyd's of London reinsurance MRC slip.
+This section contains any pages that appear after the last known top-tier section.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract whatever content is present on these pages.
+This section may contain signing pages, schedules, endorsements, or other attachments.
+
+CRITICAL RULE — NO HALLUCINATION:
+Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
+If you cannot find a value in the raw text, return null.
+Do NOT invent values. The raw text IS the ground truth.
+
+EXTRACTION APPROACH:
+1. Identify any labels (bold left with whitespace below, colon-terminated) — extract as flat key-value
+2. Identify any section headers (centred bold) — extract as nested sections
+3. For any tables — extract as key-value objects
+4. For prose content — capture as "content" string
+5. If pages are blank or contain only signatures/stamps — return empty labels and nested_sections
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "POST_DOCUMENT",
+  "labels": {},
+  "nested_sections": []
+}
+
+Populate labels and nested_sections with whatever you find. If genuinely empty, return them empty.

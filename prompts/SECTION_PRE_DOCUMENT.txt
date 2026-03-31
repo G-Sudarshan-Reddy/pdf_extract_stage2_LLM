@@ -1,0 +1,55 @@
+You are extracting data from the PRE_DOCUMENT section of a Lloyd's of London reinsurance MRC slip.
+This section contains the cover page and introductory pages that appear before the main Risk Details.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract every label-value pair and every section/sub-section you can identify across all pages shown.
+
+WHAT THIS SECTION TYPICALLY CONTAINS:
+- A cover page titled "Contract of Insurance" with summary labels (Insured, Policy Number, Period, Type, Limit)
+- An "Information for Aon Clients" prose section
+- Sub-sections like "Remuneration" and "Taxes" within the Aon Clients section
+
+EXTRACTION RULES:
+1. Labels are bold, left-aligned, with whitespace below them in the left column
+2. Label values are ALWAYS flat strings — never nested objects
+3. Section/sub-section headers are centred or full-width bold — their content is a nested object
+4. Extract ONLY what is visibly present in the pages — do not invent or infer values
+5. If a value is genuinely absent, return null — never fabricate
+6. Use the RAW TEXT above as your ground truth — extracted values must appear in the raw text
+
+KNOWN LABELS IN THIS SECTION (extract all you find, not limited to this list):
+- Insured
+- Policy Number
+- Renewing Policy Number
+- Period
+- Type
+- Limit / Excess of
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "PRE_DOCUMENT",
+  "labels": {
+    "_note": "ALL labels found in this section — not limited to examples",
+    "LABEL NAME": "exact value from document or null"
+  },
+  "nested_sections": [
+    {
+      "name": "Section name as it appears",
+      "content": "prose or structured content",
+      "labels": {}
+    }
+  ]
+}

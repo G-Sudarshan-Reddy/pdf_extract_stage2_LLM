@@ -1,0 +1,53 @@
+You are extracting data from the BROKER REMUNERATION AND DEDUCTIONS section of a Lloyd's of London reinsurance MRC slip.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract every label-value pair in this section.
+This is the shortest section — typically just two or three label-value pairs on one page.
+
+CRITICAL RULE — NO HALLUCINATION:
+Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
+If you cannot find a value in the raw text, return null.
+Do NOT invent values. The raw text IS the ground truth.
+
+LABEL EXTRACTION — OPEN SCHEMA (CRITICAL):
+Extract EVERY label you find in the raw text and page images.
+Do NOT limit extraction to the examples below.
+The examples are recognition aids only — your actual output must include ALL labels present.
+
+If you see a bold left-aligned text with whitespace below it (or ending with ":") that is not
+in the examples list — extract it anyway. Unknown labels are expected and must be captured.
+
+EXAMPLE LABELS (recognition guide only — not a complete list):
+- FEE PAYABLE BY CLIENT
+- TOTAL BROKERAGE
+- OTHER DEDUCTIONS FROM PREMIUM
+
+NOTES:
+- Values like "None", "Not Applicable", "N/A", "Nil" are valid values — do not return null for these
+- TOTAL BROKERAGE is typically a percentage (e.g. "25.00%") — capture exactly as written
+- OTHER DEDUCTIONS FROM PREMIUM is the final label in this section — it marks the end of this section
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "BROKER REMUNERATION AND DEDUCTIONS",
+  "labels": {
+    "_note": "ALL labels found in this section — not limited to examples",
+    "FEE PAYABLE BY CLIENT": "value or null",
+    "TOTAL BROKERAGE": "value or null",
+    "OTHER DEDUCTIONS FROM PREMIUM": "value or null"
+  },
+  "nested_sections": []
+}

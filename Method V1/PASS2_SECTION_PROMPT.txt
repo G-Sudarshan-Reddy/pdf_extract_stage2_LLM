@@ -24,6 +24,11 @@ Closing prose after sub-content → captured as "closing" string
 Body prose with no sub-structure → captured as "content" string
 Dotted-border notice/regulatory boxes → captured as "notices" array
 
+CRITICAL FIX — MULTIPLE SECTION HEADERS ON SAME PAGE:
+If multiple section headers appear on the same page, treat each as a separate section. For each section, extract ALL visible prose, paragraphs, or text immediately following the header as the "content" key for that section, up to the next section header or the end of the page range. 
+If a section contains only prose (no sub-headers, tables, or lists), always extract all visible text as "content". 
+Never return {} for a section if there is any visible text, even if the structure is unclear.
+
 LABELS found inside a section:
 If you see a BOLD LEFT-ALIGNED label with whitespace below it inside this section,
 it is still a FLAT key-value pair — NOT nested further.
@@ -32,6 +37,42 @@ It becomes a direct key in the section object with a string value.
 Example: If "Written %" appears as a bold left label inside "WRITTEN LINES" section:
   "Written %": "Signed and Dated Stamp / Incorporating Underwriting Reference"
 Do NOT nest it further.
+
+TABLE CONTENT — CRITICAL:
+If the section contains a table or list of items with corresponding values
+(e.g. item names on the left, amounts/values on the right in two columns),
+capture it as a nested object where each row becomes a key-value pair.
+Never return empty {} for a section that visibly contains content.
+
+CRITICAL FIX — SECURITY DETAILS AND SIMILAR SECTIONS:
+Sections like "SECURITY DETAILS", "INFORMATION", and "SETTLEMENT INFORMATION" often contain schedules, tables, lists of underwriters, or other structured data. If you see any table, schedule, or list, extract each row as a key-value pair or as an array of objects. If the structure is unclear, extract all visible text as a single "content" string. Never return {} for these sections if there is any visible content.
+
+Example for a sub-limits table:
+"PROPERTY DAMAGE": {
+  "Accounts Receivable": "EUR 10,000,000",
+  "Consequential Reduction In Value": "EUR 10,000,000",
+  "Data, Programs or Software": "EUR 10,000,000",
+  "Fine Arts": "10% of the Sum Insured or EUR 10,000,000 whichever the lesser"
+}
+ 
+LABELS INSIDE SECTIONS — THE COLON RULE:
+Any text ending with ":" on the left side is a LABEL — capture as flat key-value.
+Even inside a section, text ending with ":" is never a nested sub-section.
+Examples inside sections: "ORDER HEREON:", "BASIS OF WRITTEN LINES:", "SIGNING PROVISIONS:"
+These become: "ORDER HEREON": "value", "BASIS OF WRITTEN LINES": "value"
+ 
+NEVER RETURN EMPTY VALUE:
+If a section visibly contains any text, tables, or data on the pages provided,
+you must extract it. Only return empty {} if the pages are genuinely blank.
+If you are unsure how to structure content, use "content": "full text as string".
+An empty {} for a non-blank page is always wrong.
+
+CRITICAL FIX:
+If there is any visible text, table, or data on the pages for this section, you MUST extract it as structured content or as a "content" string. Only return {} if the pages are genuinely blank. If unsure, err on the side of extracting all visible content. Never omit visible tables, lists, or prose.
+ 
+CONTINUATION RULE:
+Extract ALL content from start_page through end_page inclusive.
+Do not stop at the first sub-header — continue extracting until end_page
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 OUTPUT EXAMPLE

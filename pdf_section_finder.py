@@ -1,0 +1,588 @@
+"""
+pdf_section_finder.py
+ProAI PDF Extract — Phase 4 Analysis Tool
+
+Scans a reinsurance MRC PDF and detects the 8 known top-tier section boundaries
+using pure text + font analysis (no AI calls, zero token cost).
+
+The 8 sections (in order):
+  0. PRE_DOCUMENT       — everything before first top-tier section
+  1. RISK DETAILS
+  2. INFORMATION
+  3. SECURITY DETAILS   — first instance where SIGNED UNDERWRITERS is NOT on same page
+  4. SUBSCRIPTION AGREEMENT
+  5. FISCAL AND REGULATORY
+  6. BROKER REMUNERATION AND DEDUCTIONS
+  7. POST_DOCUMENT      — everything after last top-tier section
+
+Usage:
+    python pdf_section_finder.py <path_to_pdf>
+
+Output:
+    Prints section map to terminal
+    Writes output/sections/<filename>_sections.json
+    Writes output/sections/<filename>_sections.txt  (human-readable)
+
+Dependencies:
+    pymupdf (already in requirements.txt)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Optional
+
+import fitz  # pymupdf
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%Y-%m-%dT%H:%M:%S",
+)
+logger = logging.getLogger("SectionFinder")
+
+OUTPUT_DIR = Path("output/sections")
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+@dataclass
+class SectionBoundary:
+    canonical_name: str         # standardised name used in output
+    matched_text: str           # exact text as it appeared in the PDF
+    start_page: Optional[int]   # 1-indexed, None if not found
+    end_page: Optional[int]     # 1-indexed, None if not found
+    status: str                 # "found", "not_found"
+    page_count: Optional[int]   # number of pages in this section
+
+
+@dataclass
+class BoldLine:
+    text: str
+    font_size: float
+
+
+# ---------------------------------------------------------------------------
+# Section search patterns
+# ---------------------------------------------------------------------------
+# Each entry: (canonical_name, list_of_regex_patterns)
+# Patterns are case-insensitive, match the core text after stripping
+# leading numbers like "1.", "2.", "5." etc.
+#
+# Order matters — this is the expected document order.
+# SECURITY DETAILS has special disambiguation logic (see below).
+
+SECTION_PATTERNS: list[tuple[str, list[str]]] = [
+    (
+        "RISK DETAILS",
+        [
+            r"^(?:\d+[\.\s]+)?risk\s+details$",
+        ],
+    ),
+    (
+        "INFORMATION",
+        [
+            r"^(?:\d+[\.\s]+)?information$",
+        ],
+    ),
+    (
+        "SECURITY DETAILS",
+        [
+            r"^(?:\d+[\.\s]+)?security\s+details$",
+        ],
+    ),
+    (
+        "SUBSCRIPTION AGREEMENT",
+        [
+            # Can appear alone or with prefix "Contract Administration..." on line above
+            r"^(?:\d+[\.\s]+)?subscription\s+agreement$",
+            r"^contract\s+administration\s+and\s+advisory\s+sections$",
+        ],
+    ),
+    (
+        "FISCAL AND REGULATORY",
+        [
+            r"^(?:\d+[\.\s]+)?fiscal\s+and\s+regulatory$",
+        ],
+    ),
+    (
+        "BROKER REMUNERATION AND DEDUCTIONS",
+        [
+            r"^(?:\d+[\.\s]+)?broker\s+remuneration\s+and\s+deductions$",
+        ],
+    ),
+]
+
+# Text that disqualifies a SECURITY DETAILS match when bold on the same page
+SECURITY_DETAILS_DISQUALIFIER = "signed underwriters"
+
+
+# ---------------------------------------------------------------------------
+# PDF font/text analysis helpers
+# ---------------------------------------------------------------------------
+def _span_text(span: dict) -> str:
+    """Extract text from a rawdict span, falling back to char data."""
+    text = span.get("text")
+    if text:
+        return text
+
+    chars = span.get("chars", [])
+    if not chars:
+        return ""
+
+    return "".join(char.get("c", "") for char in chars)
+
+
+def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
+    """
+    For every page, return a list of bold text strings that appear
+    as standalone lines (no other text on the same y-coordinate range).
+
+    Returns:
+        Dict mapping page_number (1-indexed) -> list of prominent bold line objects
+    """
+    result: dict[int, list[BoldLine]] = {}
+
+    for page_num, page in enumerate(doc, start=1):
+        page_width = page.rect.width
+        bold_lines: list[BoldLine] = []
+
+        # Get all text blocks with detailed span info
+        blocks = page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+
+        for block in blocks:
+            if block.get("type") != 0:  # type 0 = text block
+                continue
+
+            for line in block.get("lines", []):
+                spans = line.get("spans", [])
+                if not spans:
+                    continue
+
+                # Collect all text on this line and check if ALL spans are bold
+                line_text_parts: list[str] = []
+                all_bold = True
+                line_font_sizes: list[float] = []
+
+                for span in spans:
+                    span_text = _span_text(span).strip()
+                    if not span_text:
+                        continue
+                    line_text_parts.append(span_text)
+                    line_font_sizes.append(round(span.get("size", 0), 2))
+                    if not _is_bold(span.get("font", ""), span.get("flags", 0)):
+                        all_bold = False
+
+                if not line_text_parts:
+                    continue
+
+                line_text = " ".join(line_text_parts).strip()
+
+                if all_bold and line_text and line_font_sizes:
+                    bold_lines.append(BoldLine(
+                        text=line_text,
+                        font_size=max(line_font_sizes),
+                    ))
+
+        result[page_num] = bold_lines
+
+    return result
+
+
+def _is_bold(font_name: str, font_flags: int) -> bool:
+    """Detect bold by flags (bit 4) or font name."""
+    if font_flags & (2 ** 4):
+        return True
+    name_lower = font_name.lower()
+    return any(
+        indicator in name_lower
+        for indicator in ["bold", "heavy", "black", "semibold", "demibold"]
+    )
+
+
+def _normalise_for_match(text: str) -> str:
+    """
+    Normalise text for pattern matching:
+    - Strip whitespace
+    - Lowercase
+    - Collapse multiple spaces
+    - Remove leading/trailing punctuation
+    """
+    text = text.strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    text = text.strip(".")
+    return text
+
+
+def _matches_any_pattern(text: str, patterns: list[str]) -> bool:
+    """Check if normalised text matches any of the given regex patterns."""
+    normalised = _normalise_for_match(text)
+    for pattern in patterns:
+        if re.match(pattern, normalised, re.IGNORECASE):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Section detection logic
+# ---------------------------------------------------------------------------
+def find_section_pages(
+    bold_lines_per_page: dict[int, list[BoldLine]],
+    total_pages: int,
+) -> dict[str, Optional[int]]:
+    """
+    Find the start page of each top-tier section.
+
+    Special rules:
+    - SECURITY DETAILS: first instance where SIGNED UNDERWRITERS
+      is NOT also bold on the same page
+    - SUBSCRIPTION AGREEMENT: if "Contract Administration and Advisory Sections"
+      is found, use that page (it is the true section start even though
+      "Subscription Agreement" may follow on the next line or next page)
+
+    Returns:
+        Dict mapping canonical_name -> start_page (1-indexed) or None
+    """
+    found: dict[str, Optional[int]] = {name: None for name, _ in SECTION_PATTERNS}
+
+    for page_num in range(1, total_pages + 1):
+        bold_lines = bold_lines_per_page.get(page_num, [])
+        page_max_font_size = max((line.font_size for line in bold_lines), default=0.0)
+        candidate_lines = [
+            line for line in bold_lines
+            if line.font_size >= 9.0 and line.font_size >= page_max_font_size - 0.1
+        ]
+        candidate_lines_lower = [_normalise_for_match(line.text) for line in candidate_lines]
+
+        for canonical_name, patterns in SECTION_PATTERNS:
+            if found[canonical_name] is not None:
+                continue  # already found, skip
+
+            for line in candidate_lines:
+                if not _matches_any_pattern(line.text, patterns):
+                    continue
+
+                # Special disambiguation for SECURITY DETAILS
+                if canonical_name == "SECURITY DETAILS":
+                    has_signed_underwriters = any(
+                        SECURITY_DETAILS_DISQUALIFIER in line
+                        for line in candidate_lines_lower
+                    )
+                    if has_signed_underwriters:
+                        logger.info(
+                            "Page %d: Skipping SECURITY DETAILS — "
+                            "SIGNED UNDERWRITERS also bold on same page.",
+                            page_num,
+                        )
+                        break  # skip this page for SECURITY DETAILS
+
+                # Special handling for SUBSCRIPTION AGREEMENT prefix
+                # If we matched "contract administration..." treat this page
+                # as the subscription agreement start
+                if canonical_name == "SUBSCRIPTION AGREEMENT":
+                    normalised = _normalise_for_match(line.text)
+                    if re.match(
+                        r"^contract\s+administration\s+and\s+advisory\s+sections$",
+                        normalised,
+                        re.IGNORECASE,
+                    ):
+                        logger.info(
+                            "Page %d: SUBSCRIPTION AGREEMENT found via "
+                            "'Contract Administration' prefix: '%s'",
+                            page_num, line.text,
+                        )
+                        found[canonical_name] = page_num
+                        break
+
+                logger.info(
+                    "Page %d: Found '%s' — matched text: '%s'",
+                    page_num, canonical_name, line.text,
+                )
+                found[canonical_name] = page_num
+                break  # found on this page, stop checking lines
+
+    return found
+
+
+def build_section_boundaries(
+    found: dict[str, Optional[int]],
+    total_pages: int,
+) -> list[SectionBoundary]:
+    """
+    Convert start pages into full section boundaries with start/end pages.
+
+    Logic:
+    - Each section ends one page before the next section starts
+    - PRE_DOCUMENT = pages 1 to (first section start - 1)
+    - POST_DOCUMENT = pages (last section end + 1) to total_pages
+    - Missing sections are flagged but don't break the sequence
+    """
+    # Build ordered list of (canonical_name, start_page) for found sections only
+    section_order = [name for name, _ in SECTION_PATTERNS]
+    found_sections: list[tuple[str, int]] = [
+        (name, found[name])
+        for name in section_order
+        if found[name] is not None
+    ]
+
+    # Sort by start page to handle any ordering differences
+    found_sections.sort(key=lambda x: x[1])
+
+    boundaries: list[SectionBoundary] = []
+
+    # PRE_DOCUMENT
+    if found_sections:
+        first_start = found_sections[0][1]
+        if first_start > 1:
+            pre_end = first_start - 1
+            boundaries.append(SectionBoundary(
+                canonical_name="PRE_DOCUMENT",
+                matched_text="(pages before first section)",
+                start_page=1,
+                end_page=pre_end,
+                status="found",
+                page_count=pre_end,
+            ))
+        else:
+            logger.info("No PRE_DOCUMENT pages — first section starts on page 1.")
+    else:
+        # No sections found at all — entire document is pre
+        boundaries.append(SectionBoundary(
+            canonical_name="PRE_DOCUMENT",
+            matched_text="(entire document — no sections detected)",
+            start_page=1,
+            end_page=total_pages,
+            status="found",
+            page_count=total_pages,
+        ))
+
+    # Main sections
+    for i, (canonical_name, start_page) in enumerate(found_sections):
+        # End page = one before next section starts, or total_pages if last
+        if i + 1 < len(found_sections):
+            end_page = found_sections[i + 1][1] - 1
+        else:
+            end_page = total_pages
+
+        # Find original matched text from found dict
+        page_count = end_page - start_page + 1
+
+        boundaries.append(SectionBoundary(
+            canonical_name=canonical_name,
+            matched_text=canonical_name,  # updated below with actual text
+            start_page=start_page,
+            end_page=end_page,
+            status="found",
+            page_count=page_count,
+        ))
+
+    # Flag missing sections
+    found_names = {name for name, _ in found_sections}
+    for canonical_name in section_order:
+        if canonical_name not in found_names:
+            logger.warning("Section NOT FOUND: '%s'", canonical_name)
+            boundaries.append(SectionBoundary(
+                canonical_name=canonical_name,
+                matched_text="",
+                start_page=None,
+                end_page=None,
+                status="not_found",
+                page_count=None,
+            ))
+
+    # POST_DOCUMENT
+    if found_sections:
+        last_end = boundaries[-1].end_page or total_pages
+        # Find the last found section's end_page
+        found_boundaries = [b for b in boundaries if b.status == "found" and b.canonical_name != "PRE_DOCUMENT"]
+        if found_boundaries:
+            last_found_end = max(
+                b.end_page for b in found_boundaries if b.end_page is not None
+            )
+            if last_found_end < total_pages:
+                post_start = last_found_end + 1
+                boundaries.append(SectionBoundary(
+                    canonical_name="POST_DOCUMENT",
+                    matched_text="(pages after last section)",
+                    start_page=post_start,
+                    end_page=total_pages,
+                    status="found",
+                    page_count=total_pages - post_start + 1,
+                ))
+            else:
+                logger.info("No POST_DOCUMENT pages — last section ends on final page.")
+
+    return boundaries
+
+
+# ---------------------------------------------------------------------------
+# Output writers
+# ---------------------------------------------------------------------------
+def write_json_output(
+    boundaries: list[SectionBoundary],
+    output_path: Path,
+    pdf_name: str,
+    total_pages: int,
+) -> None:
+    data = {
+        "source_file": pdf_name,
+        "total_pages": total_pages,
+        "sections_found": sum(1 for b in boundaries if b.status == "found"),
+        "sections_missing": sum(1 for b in boundaries if b.status == "not_found"),
+        "boundaries": [asdict(b) for b in boundaries],
+    }
+    output_path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    logger.info("JSON written: %s", output_path)
+
+
+def write_text_report(
+    boundaries: list[SectionBoundary],
+    output_path: Path,
+    pdf_name: str,
+    total_pages: int,
+) -> None:
+    lines: list[str] = []
+    lines.append("=" * 65)
+    lines.append("SECTION BOUNDARY REPORT")
+    lines.append(f"Source:       {pdf_name}")
+    lines.append(f"Total pages:  {total_pages}")
+    lines.append(
+        f"Found:        {sum(1 for b in boundaries if b.status == 'found')}"
+    )
+    lines.append(
+        f"Not found:    {sum(1 for b in boundaries if b.status == 'not_found')}"
+    )
+    lines.append("=" * 65)
+    lines.append("")
+
+    for b in boundaries:
+        if b.status == "found":
+            lines.append(
+                f"  ✅ {b.canonical_name:<45} "
+                f"pages {b.start_page:>3} – {b.end_page:>3}  "
+                f"({b.page_count} page{'s' if b.page_count != 1 else ''})"
+            )
+        else:
+            lines.append(f"  ❌ {b.canonical_name:<45} NOT FOUND")
+
+    lines.append("")
+    lines.append("=" * 65)
+
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+    logger.info("Report written: %s", output_path)
+
+
+def print_terminal_summary(
+    boundaries: list[SectionBoundary],
+    pdf_name: str,
+    total_pages: int,
+) -> None:
+    print("\n" + "=" * 65)
+    print("SECTION BOUNDARY MAP")
+    print(f"File:  {pdf_name}")
+    print(f"Pages: {total_pages}")
+    print("=" * 65)
+    for b in boundaries:
+        if b.status == "found":
+            print(
+                f"  ✅  {b.canonical_name:<45} "
+                f"pp {b.start_page:>3}–{b.end_page:<3}  "
+                f"({b.page_count}p)"
+            )
+        else:
+            print(f"  ❌  {b.canonical_name:<45} NOT FOUND")
+    print("=" * 65 + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Public API — used by phase4_extract.py
+# ---------------------------------------------------------------------------
+def get_section_boundaries(pdf_path: Path) -> list[SectionBoundary]:
+    """
+    Main public function — call this from phase4_extract.py.
+
+    Args:
+        pdf_path: Path to the PDF file
+
+    Returns:
+        Ordered list of SectionBoundary objects.
+        Includes PRE_DOCUMENT and POST_DOCUMENT.
+        Missing sections have status="not_found" and None page values.
+
+    Raises:
+        ValueError: If PDF cannot be opened
+    """
+    try:
+        doc = fitz.open(str(pdf_path))
+    except Exception as exc:
+        raise ValueError(f"Cannot open PDF '{pdf_path}': {exc}") from exc
+
+    total_pages = len(doc)
+    logger.info("Scanning '%s' (%d pages) for section boundaries...", pdf_path.name, total_pages)
+
+    bold_lines_per_page = get_bold_lines_per_page(doc)
+    doc.close()
+
+    found = find_section_pages(bold_lines_per_page, total_pages)
+    boundaries = build_section_boundaries(found, total_pages)
+
+    return boundaries
+
+
+# ---------------------------------------------------------------------------
+# Entry point — standalone usage
+# ---------------------------------------------------------------------------
+def main() -> None:
+    if len(sys.argv) < 2:
+        print("Usage: python pdf_section_finder.py <path_to_pdf>")
+        print("Example: python pdf_section_finder.py test_docs/HISCOX-sample.pdf")
+        sys.exit(1)
+
+    pdf_path = Path(sys.argv[1])
+
+    if not pdf_path.exists():
+        print(f"Error: File not found: {pdf_path}")
+        sys.exit(1)
+
+    boundaries = get_section_boundaries(pdf_path)
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    stem = pdf_path.stem
+
+    write_json_output(
+        boundaries,
+        OUTPUT_DIR / f"{stem}_sections.json",
+        pdf_path.name,
+        sum(b.page_count or 0 for b in boundaries if b.canonical_name in ("PRE_DOCUMENT", "POST_DOCUMENT"))
+        + sum(b.page_count or 0 for b in boundaries if b.status == "found" and b.canonical_name not in ("PRE_DOCUMENT", "POST_DOCUMENT")),
+    )
+
+    total_pages_calc = max(
+        (b.end_page or 0) for b in boundaries if b.end_page is not None
+    ) if boundaries else 0
+
+    write_text_report(
+        boundaries,
+        OUTPUT_DIR / f"{stem}_sections.txt",
+        pdf_path.name,
+        total_pages_calc,
+    )
+
+    print_terminal_summary(boundaries, pdf_path.name, total_pages_calc)
+    print(f"Output saved to: {OUTPUT_DIR.resolve()}")
+
+
+if __name__ == "__main__":
+    main()

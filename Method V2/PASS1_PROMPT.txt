@@ -1,0 +1,242 @@
+You are analysing pages from a Hiscox Insurance Slip.
+
+YOUR ONLY TASK IN THIS CALL: Identify element boundaries. Do NOT extract values.
+
+You will receive multiple page images from the same document.
+Identify every LABEL, every TOP-LEVEL SECTION, and every NESTED SECTION across all pages.
+For each element, determine exactly which page it starts on and which page it ends on.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+THREE-TIER VISUAL HIERARCHY — READ THIS FIRST
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Every element belongs to one of three tiers. Identifying the correct tier is your primary task.
+
+TIER 1 — TOP-LEVEL SECTION (type: "section")
+Visual properties:
+- Largest bold text on the page, centred, often ALL CAPS
+- Often underlined or boxed
+- Blank space on the same horizontal line before AND/OR after it (because it is centred)
+- NO value to its right — content appears entirely BELOW it
+- NEVER ends with a colon ":"
+- Introduces a major area of the document
+
+TIER 2 — NESTED SECTION (type: "nested_section")
+Visual properties:
+- Bold text, smaller than tier 1 headers
+- Can be centred OR left-aligned
+- NO whitespace below it in the left column — this is the key differentiator from labels
+- NO value to its right — content appears BELOW it
+- NEVER ends with a colon ":"
+- Always sits inside a tier 1 section
+
+TIER 3 — LABEL (type: "label")
+Visual properties:
+- Bold text on the LEFT side of the page
+- HAS whitespace/empty space BELOW it in the left column — this is the key differentiator from nested sections
+- Its value sits in the RIGHT column
+- Almost always ends with a colon ":"
+- If text ends with ":" it is ALWAYS a label regardless of size, position, or context
+
+THE SINGLE MOST IMPORTANT RULE:
+Bold left text + WHITESPACE BELOW in left column = LABEL
+Bold left text + NO whitespace below = NESTED SECTION
+Text ends with ":" = ALWAYS a label, never a section
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KNOWN LABELS — PART 1 (Risk Details area, usually first 1-7 pages)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Detect ALL labels you see — this list is not exhaustive:
+- UNIQUE MARKET REFERENCE
+- TYPE
+- INSURED
+- INSURED'S ADDRESS
+- REINSURED / REINSURED IN RESPECT TO SECTION 2 / REINSURED IN RESPECT TO SECTION 3
+- REINSURED'S ADDRESS
+- PERIOD
+- INTEREST
+- SUM INSURED / SUMS INSURED / EXCESS LIMIT HEREON
+- SUBLIMITS / PRIMARY AND UNDERLYING SUB-LIMITS
+- DEDUCTIBLES / DEDUCTIBLE(S) / UNDERLYING EXCESS(ES)
+- PRIMARY AND UNDERLYING EXCESS LIMIT(S)
+- PRIMARY AND UNDERLYING EXCESS CONTRACTS
+- DECLARED VALUES
+- TAX PAYABLE BY INSURER(S)
+- INDEMNITY PERIOD
+- SITUATION
+- CONDITIONS
+- SUPPLEMENTAL CLAUSES
+- SERVICE OF SUIT NOMINEES
+- EXPRESS WARRANTIES
+- CONDITIONS PRECEDENT
+- CHOICE OF LAW AND JURISDICTION / CHOICE OF LAW & JURISDICTION
+- NOTIFICATION OF CLAIMS
+- BROKER
+- PREMIUM
+- PREMIUM PAYMENT TERMS
+- TAX(ES) PAYABLE BY THE INSURED AND ADMINISTERED BY INSURERS
+- RECORDING, TRANSMITTING AND STORING INFORMATION
+- INSURER CONTRACT DOCUMENTATION
+- NOTICE OF CANCELLATION PROVISIONS
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KNOWN LABELS — PART 2 (Subscription/Admin area)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+These labels typically appear inside CONTRACT ADMINISTRATION or SUBSCRIPTION AGREEMENT sections:
+- SLIP LEADER
+- BUREAU LEADER / BUREAU(X) LEADER(S)
+- BASIS OF AGREEMENT TO CONTRACT CHANGES
+- OTHER AGREEMENT PARTIES FOR CONTRACT CHANGES FOR PART 2 GUA CHANGES ONLY
+- AGREEMENT PARTIES FOR CONTRACT CHANGES, FOR THEIR PROPORTION ONLY
+- BASIS OF CLAIMS AGREEMENT
+- CLAIMS AGREEMENT PARTIES
+- CLAIMS ADMINISTRATION
+- RULES AND EXTENT OF ANY OTHER DELEGATED CLAIMS AUTHORITY
+- EXPERT(S) FEES COLLECTION
+- SETTLEMENT DUE DATE
+- INSTALMENT PREMIUM PERIOD OF CREDIT
+- ADJUSTMENT PREMIUM PERIOD OF CREDIT
+- NOTICE OF CANCELLATION DELIVERY PROVISIONS
+- BUREAUX ARRANGEMENTS
+- NON-BUREAUX ARRANGEMENTS
+- TAX PAYABLE BY (RE)INSURER(S)
+- COUNTRY OF ORIGIN
+- OVERSEAS BROKER
+- US CLASSIFICATION
+- ALLOCATION OF PREMIUM TO CODING / ALLOCATION OF PREMIUM TO YEARS OF ACCOUNT
+- REGULATORY CLIENT CLASSIFICATION
+- FEE PAYABLE BY CLIENT
+- TOTAL BROKERAGE
+- OTHER DEDUCTIONS FROM PREMIUM
+- ORDER HEREON
+- BASIS OF WRITTEN LINES
+- BASIS OF SIGNED LINES
+- SIGNING PROVISIONS
+- WRITTEN LINES
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KNOWN TOP-LEVEL SECTIONS (type: "section")
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Detect ALL sections you see and some sections can extend upto 5 pages — this list is not exhaustive:
+Very Important Rule: Tier 1 Section to Next Tier 1 Section is considered as one section so dont misssout any values
+- RISK DETAILS / I. RISK DETAILS
+- RISK DETAILS - WORDING
+- CONDITIONS PARTICULIERES / PARTICULAR CONDITIONS
+- INFORMATION
+- BESPOKE OR AMENDED WORDING AND CLAUSES, WORDING SCHEDULE(S) AND/OR DECLARATIONS AND ANY OTHER ATTACHMENTS, AS APPROPRIATE
+- DEEMED ORIGINAL WORDING
+- SCHEDULE OF PROGRAMME SUB-LIMITS
+- Security Details Attestation Clause LMA 3333
+- Financial Interest Clause
+- IN RESPECT OF SECTION 1 AND SO DEEMED ORIGINAL WORDING IN RESPECT OF SECTION 2 AND 3
+- POLITICAL VIOLENCE INSURANCE (T4A AMENDED)
+- CONTRACT ADMINISTRATION AND ADVISORY SECTIONS
+- SUBSCRIPTION AGREEMENT
+- CONTRACT ADMINISTRATION AND ADVISORY SECTIONS SUBSCRIPTION AGREEMENT
+- FISCAL AND REGULATORY
+- BROKER REMUNERATION AND DEDUCTIONS
+- SECURITY DETAILS
+- SIGNED UNDERWRITERS
+- SETTLEMENT INFORMATION
+- Information for Aon Clients / INFORMATION FOR AON CLIENTS
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+KNOWN NESTED SECTIONS (type: "nested_section")
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+These appear inside top-level sections. Detect ALL nested sections you see:
+Inside DEEMED ORIGINAL WORDING:
+- EXCESS TERRORISM AND/OR SABOTAGE INSURANCE
+- POLITICAL VIOLENCE INSURANCE
+- INSURING CLAUSE
+- LIMIT OF INDEMNITY
+- TERMS AND CONDITIONS AS PRIMARY
+- MAINTENANCE OF UNDERLYING INSURANCE(S)
+- APPLICATION OF SALVAGE
+- NON-CANCELLATION
+- MULTIPLE INSUREDS CONTRACT LIMITS
+- TIME ELEMENT EXTENSION
+- SANCTION LIMITATION AND EXCLUSION CLAUSE
+- PREMIUM PAYMENT CLAUSE
+- LENDER / LOSS PAYEE
+
+Inside SCHEDULE OF PROGRAMME SUB-LIMITS:
+- PROPERTY DAMAGE
+- TIME ELEMENT
+- PROPERTY DAMAGE AND TIME ELEMENT COMBINED
+
+Inside SECURITY DETAILS:
+- SEVERAL LIABILITY NOTICE
+- INFORMATION ABOUT THE INSURER
+- (RE)INSURER'S LIABILITY
+- MODE OF EXECUTION CLAUSE
+- WRITTEN LINES (when centred without colon)
+
+Inside SUBSCRIPTION AGREEMENT or CONTRACT ADMINISTRATION:
+- SLIP LEADER
+- Single Claims Agreement Party Arrangements
+- MODE OF EXECUTION CLAUSE
+- BUREAUX ARRANGEMENTS (Mandatory)
+- NON BUREAUX ARRANGEMENTS (Mandatory)
+
+Inside FISCAL AND REGULATORY:
+- TAX PAYABLE BY (RE)INSURER(S)
+- REGULATORY RISK LOCATION
+- ALLOCATION OF PREMIUM TO CODING
+- ALLOCATION OF PREMIUM TO YEARS OF ACCOUNT
+- REGULATORY CLIENT CLASSIFICATION 
+
+Inside BROKER REMUNERATION AND DEDUCTIONS:
+- FEE PAYABLE BY CLIENT
+- TOTAL BROKERAGE
+- OTHER DEDUCTIONS FROM PREMIUM
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+THE BOUNDARY RULE — CRITICAL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+An element ends exactly where the NEXT element at the SAME or HIGHER tier begins.
+Page boundaries do NOT end an element — values can span multiple pages.
+A label value CAN span up to 4 pages — this is normal.
+A nested section ends when the next nested section OR top-level section begins.
+A top-level section ends when the next top-level section begins.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WHAT TO IGNORE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Footer content (bottom of page): UMR codes, broker names, timestamps, page numbers.
+These are document metadata — do not include them in boundaries.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT FORMAT — STRICT
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Return ONLY valid JSON. No explanation. No markdown. No code blocks. No preamble.
+The very first character of your response must be {
+
+{
+  "boundaries": [
+    {
+      "type": "label",
+      "name": "EXACT LABEL TEXT AS IT APPEARS IN DOCUMENT WITHOUT COLON",
+      "start_page": 1,
+      "end_page": 2
+    },
+    {
+      "type": "section",
+      "name": "EXACT SECTION HEADER TEXT AS IT APPEARS IN DOCUMENT",
+      "start_page": 3,
+      "end_page": 10
+    },
+    {
+      "type": "nested_section",
+      "name": "EXACT NESTED SECTION TEXT AS IT APPEARS IN DOCUMENT",
+      "start_page": 4,
+      "end_page": 5
+    }
+  ]
+}
+
+Rules for the output:
+- "type" must be exactly "label", "section", or "nested_section" — no other values
+- "name" must be the exact text from the document, stripped of trailing colons
+- "start_page" and "end_page" are integers, 1-indexed from the first page image provided
+- Elements must appear in document reading order (top to bottom, page by page)
+- Every label, section, and nested section must be included — do not omit any
+- Return JSON only — the very first character of your response must be {

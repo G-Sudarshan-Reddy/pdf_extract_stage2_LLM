@@ -1,0 +1,86 @@
+You are extracting data from the INFORMATION section of a Lloyd's of London reinsurance MRC slip.
+This section primarily contains schedule of programme sub-limits tables.
+
+PAGES TO EXTRACT: pages {start_page} to {end_page}
+RAW TEXT FROM THESE PAGES:
+---
+{raw_text}
+---
+
+YOUR TASK:
+Extract the complete content of this section including all tables and prose.
+
+CRITICAL RULE — NO HALLUCINATION:
+Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
+If you cannot find a value in the raw text, return null.
+Do NOT invent values. The raw text IS the ground truth.
+
+WHAT THIS SECTION CONTAINS:
+- Introductory prose (submissions provided to re-insurers etc.)
+- SCHEDULE OF PROGRAMME SUB-LIMITS — a nested section containing tables
+  - PROPERTY DAMAGE table: item names on left, monetary values on right
+  - TIME ELEMENT table: item names on left, monetary values on right
+  - PROPERTY DAMAGE AND TIME ELEMENT COMBINED table
+
+TABLE EXTRACTION RULES:
+- Each row in the table becomes a key-value pair
+- Key = item name exactly as written (left column)
+- Value = amount/description exactly as written (right column)
+- If a value spans multiple lines, join them into one string
+- Preserve currency symbols, percentages, and conditions exactly
+
+EXAMPLE TABLE EXTRACTION:
+If the page shows:
+  "Accounts Receivable    EUR 10,000,000"
+  "Fine Arts              10% of the Sum Insured or EUR 10,000,000 whichever the lesser"
+
+Extract as:
+  "Accounts Receivable": "EUR 10,000,000",
+  "Fine Arts": "10% of the Sum Insured or EUR 10,000,000 whichever the lesser"
+
+
+OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
+The "labels" object in your output is NOT limited to any fixed set of keys.
+Include EVERY label you find across all pages, whether or not it appears in the examples above.
+Do not omit any label. Do not skip unfamiliar label names.
+Your output labels object may have more keys than shown in the example below.
+
+OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
+{
+  "section": "INFORMATION",
+  "labels": {},
+  "nested_sections": [
+    {
+      "name": "SCHEDULE OF PROGRAMME SUB-LIMITS",
+      "start_page": 0,
+      "end_page": 0,
+      "content": "introductory prose text if any",
+      "labels": {},
+      "nested_sections": [
+        {
+          "name": "PROPERTY DAMAGE",
+          "content": {},
+          "labels": {
+            "Accounts Receivable": "EUR 10,000,000",
+            "Consequential Reduction In Value": "EUR 10,000,000"
+          },
+          "nested_sections": []
+        },
+        {
+          "name": "TIME ELEMENT",
+          "content": {},
+          "labels": {},
+          "nested_sections": []
+        },
+        {
+          "name": "PROPERTY DAMAGE AND TIME ELEMENT COMBINED",
+          "content": {},
+          "labels": {},
+          "nested_sections": []
+        }
+      ]
+    }
+  ]
+}
+
+Replace start_page and end_page with actual full-document page numbers.

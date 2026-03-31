@@ -1,19 +1,30 @@
 """
-Phase 4 — Claude AI Extraction Pipeline
+Phase 4 — Claude AI Extraction Pipeline v4.0
 ProAI PDF Extract Project
 
-Extracts structured JSON from reinsurance MRC slip PDFs using Claude Vision
-via Azure AI Foundry. Uses a two-pass approach:
-  Pass 1: Boundary detection (identify all labels and section headers + page ranges)
-  Pass 2: Value extraction (extract full value for each element using its page range)
+Architecture:
+  Step 1: Code-based section boundary detection (pdf_section_finder.py)
+  Step 2: Per section — extract raw text using PyMuPDF (zero AI cost)
+  Step 3: Per section — single AI call with raw text + images as ground truth
+  Step 4: Per section — validate extracted values against raw text
+  Step 5: Assemble 8 section JSONs into final document JSON
+
+Anti-hallucination strategy:
+  - Raw PDF text is injected into every prompt as ground truth
+  - Model is explicitly told to only return values found in raw text
+  - Every extracted value is cross-checked against raw text
+  - Values not found in raw text are flagged UNVERIFIED for human review
+
+Output schema v4.0:
+  {
+    "document": { metadata + validation_summary },
+    "key_fields": [ { label, value, page, section, confidence } ],
+    "sections":   [ { name, start_page, end_page, status, content, nested_sections } ],
+    "validation_report": [ { label, section, page, status, note } ]
+  }
 
 Usage:
     python phase4_extract.py <path_to_pdf>
-
-Environment variables (set in .env file):
-    AZURE_AI_ENDPOINT      — Azure AI Foundry endpoint URL
-    AZURE_AI_MODEL_NAME    — Deployed model name
-    AZURE_AI_API_KEY       — API key (local testing only)
 """
 
 from __future__ import annotations
@@ -22,18 +33,21 @@ import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import fitz  # pymupdf
 import requests
 from dotenv import load_dotenv
 
+from pdf_section_finder import get_section_boundaries, SectionBoundary
+
 # ---------------------------------------------------------------------------
-# Logging setup
+# Logging
 # ---------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
@@ -51,30 +65,59 @@ AZURE_AI_ENDPOINT: str = os.getenv("AZURE_AI_ENDPOINT", "")
 AZURE_AI_MODEL_NAME: str = os.getenv("AZURE_AI_MODEL_NAME", "")
 AZURE_AI_API_KEY: str = os.getenv("AZURE_AI_API_KEY", "")
 
-RENDER_DPI: int = 200          # Page render resolution — minimum 200 for accuracy
-PASS1_MAX_TOKENS: int = 5000   # Boundary detection only — no values needed
-PASS2_MAX_TOKENS: int = 7000   # Full value extraction — values can be long
+RENDER_DPI: int = 200
+SECTION_MAX_TOKENS: int = 8000
 API_RETRY_COUNT: int = 3
 API_RETRY_DELAY_SECONDS: int = 5
-TEMPERATURE: float = 0.0       # Zero temperature — deterministic extraction
+TEMPERATURE: float = 0.0
 
 OUTPUT_DIR: Path = Path("output")
+SCRIPT_DIR: Path = Path(__file__).parent
+PROMPTS_DIR: Path = SCRIPT_DIR / "prompts"
+
+token_tracker: dict[str, int] = {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+}
+
+# ---------------------------------------------------------------------------
+# Section → prompt file mapping
+# ---------------------------------------------------------------------------
+SECTION_PROMPT_MAP: dict[str, str] = {
+    "PRE_DOCUMENT":                    "SECTION_PRE_DOCUMENT.txt",
+    "RISK DETAILS":                    "SECTION_RISK_DETAILS.txt",
+    "INFORMATION":                     "SECTION_INFORMATION.txt",
+    "SECURITY DETAILS":                "SECTION_SECURITY_DETAILS.txt",
+    "SUBSCRIPTION AGREEMENT":          "SECTION_SUBSCRIPTION_AGREEMENT.txt",
+    "FISCAL AND REGULATORY":           "SECTION_FISCAL_AND_REGULATORY.txt",
+    "BROKER REMUNERATION AND DEDUCTIONS": "SECTION_BROKER_REMUNERATION.txt",
+    "POST_DOCUMENT":                   "SECTION_POST_DOCUMENT.txt",
+}
+
+# Canonical → prompt file for variants
+SECTION_PROMPT_ALIASES: dict[str, str] = {
+    "CONTRACT ADMINISTRATION AND ADVISORY SECTIONS SUBSCRIPTION AGREEMENT": "SECTION_SUBSCRIPTION_AGREEMENT.txt",
+    "CONTRACT ADMINISTRATION AND ADVISORY SECTIONS": "SECTION_SUBSCRIPTION_AGREEMENT.txt",
+}
+
 
 # ---------------------------------------------------------------------------
 # Prompt loading
 # ---------------------------------------------------------------------------
-SCRIPT_DIR = Path(__file__).parent
-
-
-def _load_prompt(filename: str) -> str:
-    """Load a prompt template from file."""
-    prompt_path = SCRIPT_DIR / filename
-    if not prompt_path.exists():
-        raise FileNotFoundError(
-            f"Prompt file not found: {prompt_path}. "
-            "Ensure PASS1_PROMPT.txt, PASS2_LABEL_PROMPT.txt, "
-            "and PASS2_SECTION_PROMPT.txt are in the same directory as this script."
+def _load_section_prompt(canonical_name: str) -> str:
+    """Load the section-specific prompt for a given section."""
+    filename = SECTION_PROMPT_MAP.get(canonical_name) or SECTION_PROMPT_ALIASES.get(canonical_name)
+    if not filename:
+        logger.warning(
+            "No specific prompt for section '%s' — using POST_DOCUMENT prompt as fallback.",
+            canonical_name,
         )
+        filename = "SECTION_POST_DOCUMENT.txt"
+
+    prompt_path = PROMPTS_DIR / filename
+    if not prompt_path.exists():
+        raise FileNotFoundError(f"Prompt file not found: {prompt_path}")
     return prompt_path.read_text(encoding="utf-8")
 
 
@@ -82,17 +125,8 @@ def _load_prompt(filename: str) -> str:
 # PDF rendering
 # ---------------------------------------------------------------------------
 def render_pdf_pages_to_base64(pdf_path: Path, dpi: int = RENDER_DPI) -> list[str]:
-    """
-    Render all pages of a PDF to base64-encoded PNG images.
-
-    Returns:
-        List of base64 strings, one per page, in page order (1-indexed access via [i-1])
-
-    Raises:
-        ValueError: If the PDF has no pages or cannot be opened
-    """
+    """Render all PDF pages to base64-encoded PNG images."""
     logger.info("Rendering PDF: %s at %d DPI", pdf_path.name, dpi)
-
     try:
         doc = fitz.open(str(pdf_path))
     except Exception as exc:
@@ -103,21 +137,16 @@ def render_pdf_pages_to_base64(pdf_path: Path, dpi: int = RENDER_DPI) -> list[st
         raise ValueError(f"PDF '{pdf_path}' has no pages.")
 
     logger.info("Total pages: %d", total_pages)
-
     pages_b64: list[str] = []
-
-    matrix = fitz.Matrix(dpi / 72, dpi / 72)  # 72 DPI is PyMuPDF baseline
+    matrix = fitz.Matrix(dpi / 72, dpi / 72)
 
     for page_num in range(total_pages):
         page = doc[page_num]
         pixmap = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False)
-        png_bytes = pixmap.tobytes("png")
-        b64 = base64.b64encode(png_bytes).decode("utf-8")
-        pages_b64.append(b64)
-        logger.debug("Rendered page %d/%d", page_num + 1, total_pages)
+        pages_b64.append(base64.b64encode(pixmap.tobytes("png")).decode("utf-8"))
 
     doc.close()
-    logger.info("All %d pages rendered successfully.", total_pages)
+    logger.info("All %d pages rendered.", total_pages)
     return pages_b64
 
 
@@ -126,32 +155,48 @@ def get_page_images_for_range(
     start_page: int,
     end_page: int,
 ) -> list[str]:
-    """
-    Return the base64 page images for a specific page range (1-indexed, inclusive).
-    Clamps to valid page indices to avoid IndexError.
-    """
+    """Return base64 images for a 1-indexed inclusive page range."""
     total = len(pages_b64)
-    start_idx = max(0, start_page - 1)
-    end_idx = min(total, end_page)
-    return pages_b64[start_idx:end_idx]
+    return pages_b64[max(0, start_page - 1):min(total, end_page)]
 
 
 # ---------------------------------------------------------------------------
-# Azure AI Foundry API call
+# Raw text extraction (PyMuPDF — zero AI cost)
+# ---------------------------------------------------------------------------
+def extract_raw_text_for_pages(pdf_path: Path, start_page: int, end_page: int) -> str:
+    """
+    Extract plain text from a page range using PyMuPDF.
+    This is the ground truth used to detect hallucinations.
+    """
+    try:
+        doc = fitz.open(str(pdf_path))
+    except Exception as exc:
+        raise ValueError(f"Cannot open PDF: {exc}") from exc
+
+    total_pages = len(doc)
+    text_parts: list[str] = []
+
+    for page_idx in range(
+        max(0, start_page - 1),
+        min(total_pages, end_page)
+    ):
+        page = doc[page_idx]
+        page_text = page.get_text("text")
+        text_parts.append(f"[PAGE {page_idx + 1}]\n{page_text}")
+
+    doc.close()
+    return "\n\n".join(text_parts)
+
+
+# ---------------------------------------------------------------------------
+# Azure AI Foundry API
 # ---------------------------------------------------------------------------
 def _build_message_content(prompt: str, page_images_b64: list[str]) -> list[dict]:
-    """
-    Build the message content array for the API call.
-    Text prompt comes first, then one image block per page.
-    """
     content: list[dict] = [{"type": "text", "text": prompt}]
     for b64 in page_images_b64:
         content.append({
             "type": "image_url",
-            "image_url": {
-                "url": f"data:image/png;base64,{b64}",
-                "detail": "high",
-            },
+            "image_url": {"url": f"data:image/png;base64,{b64}", "detail": "high"},
         })
     return content
 
@@ -160,45 +205,27 @@ def call_ai_api(
     prompt: str,
     page_images_b64: list[str],
     max_tokens: int,
-    call_label: str = "API call",
-) -> str:
-    """
-    Call Azure AI Foundry with a prompt and page images.
-    Retries up to API_RETRY_COUNT times on failure.
-
-    Args:
-        prompt: The text prompt to send
-        page_images_b64: List of base64 PNG page images to include
-        max_tokens: Maximum tokens for the response
-        call_label: Human-readable label for logging
-
-    Returns:
-        Raw string response from the model
-
-    Raises:
-        RuntimeError: If all retries are exhausted
-    """
+    call_label: str,
+) -> tuple[str, dict]:
+    """Call Azure AI Foundry. Returns (raw_response, usage_dict)."""
     if not AZURE_AI_ENDPOINT or not AZURE_AI_MODEL_NAME:
-        raise RuntimeError(
-            "AZURE_AI_ENDPOINT and AZURE_AI_MODEL_NAME must be set in .env"
-        )
+        raise RuntimeError("AZURE_AI_ENDPOINT and AZURE_AI_MODEL_NAME must be set in .env")
 
-    url = f"{AZURE_AI_ENDPOINT.rstrip('/')}/openai/deployments/{AZURE_AI_MODEL_NAME}/chat/completions?api-version=2024-12-01-preview"
-
-    headers = {
-        "Content-Type": "application/json",
-        "api-key": AZURE_AI_API_KEY,
-    }
-
+    url = (
+        f"{AZURE_AI_ENDPOINT.rstrip('/')}/openai/deployments/{AZURE_AI_MODEL_NAME}"
+        f"/chat/completions?api-version=2025-01-01-preview"
+    )
+    headers = {"Content-Type": "application/json", "api-key": AZURE_AI_API_KEY}
     payload = {
         "messages": [
             {
                 "role": "system",
                 "content": (
-                    "You are a professional data extraction assistant for a regulated financial "
-                    "services company. You extract factual information from legal and insurance "
-                    "documents for compliance and record-keeping purposes. "
-                    "All documents are legitimate business records. "
+                    "You are a professional data extraction assistant for a regulated "
+                    "financial services company. You extract factual information from "
+                    "legal and insurance documents for compliance purposes. "
+                    "You ONLY return values that exist in the provided raw text. "
+                    "You NEVER invent, infer, or hallucinate values. "
                     "Respond only with the requested JSON."
                 ),
             },
@@ -211,115 +238,76 @@ def call_ai_api(
         "temperature": TEMPERATURE,
     }
 
-    def _extract_error_message(response: requests.Response) -> str:
+    def _err(r: requests.Response) -> str:
         try:
-            err_obj = response.json().get("error", {})
-            code = err_obj.get("code", "")
-            message = err_obj.get("message", "")
-            param = err_obj.get("param", "")
-            parts = [p for p in [code, message, f"param={param}" if param else ""] if p]
-            if parts:
-                return " | ".join(parts)
+            e = r.json().get("error", {})
+            return " | ".join(p for p in [e.get("code", ""), e.get("message", "")] if p) or r.text[:400]
         except Exception:
-            pass
-        text = response.text.strip()
-        return text[:600] if text else "<no response body>"
-
-    def _is_content_filter(response: requests.Response) -> bool:
-        try:
-            return response.json().get("error", {}).get("code", "") == "content_filter"
-        except Exception:
-            return False
+            return r.text[:400]
 
     last_error: Exception | None = None
 
     for attempt in range(1, API_RETRY_COUNT + 1):
         try:
             logger.info(
-                "%s — attempt %d/%d | pages: %d | max_completion_tokens: %d",
-                call_label,
-                attempt,
-                API_RETRY_COUNT,
-                len(page_images_b64),
-                max_tokens,
+                "%s — attempt %d/%d | pages: %d | max_tokens: %d",
+                call_label, attempt, API_RETRY_COUNT, len(page_images_b64), max_tokens,
             )
-            response = requests.post(url, headers=headers, json=payload, timeout=120)
+            response = requests.post(url, headers=headers, json=payload, timeout=180)
 
             if response.status_code == 400:
-                error_detail = _extract_error_message(response)
-                if _is_content_filter(response):
-                    logger.warning(
-                        "%s — content_filter triggered by Azure (not retrying): %s",
-                        call_label,
-                        error_detail,
-                    )
-                    raise RuntimeError(f"content_filter: {error_detail}")
-                logger.warning(
-                    "%s — attempt %d returned HTTP 400: %s",
-                    call_label,
-                    attempt,
-                    error_detail,
-                )
-                last_error = RuntimeError(f"HTTP 400: {error_detail}")
-
+                detail = _err(response)
+                if response.json().get("error", {}).get("code", "") == "content_filter":
+                    raise RuntimeError(f"content_filter: {detail}")
+                logger.warning("%s — HTTP 400: %s", call_label, detail)
+                last_error = RuntimeError(f"HTTP 400: {detail}")
             else:
                 response.raise_for_status()
                 data = response.json()
-
-                raw_content: str = (
+                raw = (
                     data.get("choices", [{}])[0]
                     .get("message", {})
                     .get("content", "")
                     .strip()
                 )
-
-                if not raw_content:
+                if not raw:
                     raise ValueError("Model returned empty response.")
 
+                usage = data.get("usage", {})
+                usage_dict = {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                }
+                token_tracker["prompt_tokens"] += usage_dict["prompt_tokens"]
+                token_tracker["completion_tokens"] += usage_dict["completion_tokens"]
+                token_tracker["total_tokens"] += usage_dict["total_tokens"]
+
                 logger.info("%s — success on attempt %d.", call_label, attempt)
-                return raw_content
+                return raw, usage_dict
 
         except RuntimeError:
             raise
-        except requests.HTTPError as exc:
-            last_error = exc
-            logger.warning(
-                "%s — attempt %d failed with HTTP error: %s",
-                call_label,
-                attempt,
-                exc,
-            )
         except Exception as exc:
             last_error = exc
-            logger.warning(
-                "%s — attempt %d failed: %s",
-                call_label,
-                attempt,
-                exc,
-            )
+            logger.warning("%s — attempt %d failed: %s", call_label, attempt, exc)
 
         if attempt < API_RETRY_COUNT:
             logger.info("Retrying in %d seconds...", API_RETRY_DELAY_SECONDS)
             time.sleep(API_RETRY_DELAY_SECONDS)
 
     raise RuntimeError(
-        f"{call_label} failed after {API_RETRY_COUNT} attempts. "
-        f"Last error: {last_error}"
+        f"{call_label} failed after {API_RETRY_COUNT} attempts. Last error: {last_error}"
     )
 
 
 # ---------------------------------------------------------------------------
-# JSON parsing helpers
+# JSON parsing
 # ---------------------------------------------------------------------------
-def _clean_json_response(raw: str) -> str:
-    """
-    Strip markdown code fences if the model wraps its response in them.
-    Returns the cleaned string ready for json.loads().
-    """
+def _clean_json(raw: str) -> str:
     raw = raw.strip()
     if raw.startswith("```"):
         lines = raw.splitlines()
-        # Remove first line (```json or ```) and last line (```)
         lines = lines[1:] if lines[0].startswith("```") else lines
         lines = lines[:-1] if lines and lines[-1].strip() == "```" else lines
         raw = "\n".join(lines).strip()
@@ -327,243 +315,320 @@ def _clean_json_response(raw: str) -> str:
 
 
 def parse_json_response(raw: str, call_label: str) -> dict:
-    """
-    Parse the model's JSON response.
-
-    Raises:
-        ValueError: If the response cannot be parsed as valid JSON
-    """
-    cleaned = _clean_json_response(raw)
+    cleaned = _clean_json(raw)
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError as exc:
         raise ValueError(
-            f"{call_label} — invalid JSON response. "
-            f"Parse error: {exc}. Raw response (first 500 chars): {raw[:500]}"
+            f"{call_label} — invalid JSON. Error: {exc}. Response (first 500): {raw[:500]}"
         ) from exc
 
 
 # ---------------------------------------------------------------------------
-# Pass 1 — Boundary detection
+# Validation — anti-hallucination check
 # ---------------------------------------------------------------------------
-def run_pass1_boundary_detection(
-    pages_b64: list[str],
-) -> list[dict]:
+def _normalise_for_check(text: str) -> str:
+    """Normalise text for comparison — lowercase, collapse whitespace."""
+    return re.sub(r"\s+", " ", text.lower().strip())
+
+
+def validate_value_against_raw_text(
+    value: Any,
+    raw_text: str,
+    label: str,
+) -> str:
     """
-    Send all pages to the model and identify element boundaries.
+    Check if an extracted value appears in the raw PDF text.
 
     Returns:
-        List of boundary dicts: [{type, name, start_page, end_page}, ...]
-
-    Raises:
-        ValueError: If Pass 1 returns invalid JSON (fails entire document)
+        "VERIFIED"    — value found in raw text
+        "UNVERIFIED"  — value not found in raw text (possible hallucination)
+        "NULL"        — value is null (may or may not be correct)
+        "SKIPPED"     — value is a dict/object (nested, skip string check)
     """
-    logger.info("=== PASS 1: Boundary Detection ===")
-    logger.info("Sending all %d pages to model.", len(pages_b64))
+    if value is None:
+        return "NULL"
 
-    prompt_template = _load_prompt("PASS1_PROMPT.txt")
+    if isinstance(value, dict):
+        return "SKIPPED"
 
-    raw_response = call_ai_api(
-        prompt=prompt_template,
-        page_images_b64=pages_b64,
-        max_tokens=PASS1_MAX_TOKENS,
-        call_label="Pass1-BoundaryDetection",
-    )
+    value_str = str(value).strip()
+    if not value_str:
+        return "NULL"
 
-    parsed = parse_json_response(raw_response, call_label="Pass1-BoundaryDetection")
+    # For very short values (single words, single numbers) — lighter check
+    norm_value = _normalise_for_check(value_str)
+    norm_raw = _normalise_for_check(raw_text)
 
-    boundaries: list[dict] = parsed.get("boundaries", [])
+    # Check first 80 chars of value against raw text — avoids false negatives
+    # on long values where the first meaningful phrase must be present
+    check_phrase = norm_value[:80].strip()
+    if not check_phrase:
+        return "NULL"
 
-    if not boundaries:
-        raise ValueError(
-            "Pass 1 returned no boundaries. "
-            "The model did not identify any labels or section headers."
-        )
+    if check_phrase in norm_raw:
+        return "VERIFIED"
 
-    # Validate each boundary entry
-    for i, b in enumerate(boundaries):
-        if b.get("type") not in ("label", "section"):
-            raise ValueError(
-                f"Pass 1 boundary [{i}] has invalid type: {b.get('type')}. "
-                "Expected 'label' or 'section'."
-            )
-        if not b.get("name"):
-            raise ValueError(f"Pass 1 boundary [{i}] is missing 'name' field.")
-        if not isinstance(b.get("start_page"), int) or not isinstance(b.get("end_page"), int):
-            raise ValueError(
-                f"Pass 1 boundary [{i}] '{b.get('name')}' has non-integer page numbers."
-            )
+    # Fallback: check individual key tokens for very short values
+    tokens = [t for t in norm_value.split() if len(t) > 3]
+    if tokens and all(t in norm_raw for t in tokens[:3]):
+        return "VERIFIED"
 
-    logger.info(
-        "Pass 1 complete. Found %d elements: %d labels, %d sections.",
-        len(boundaries),
-        sum(1 for b in boundaries if b["type"] == "label"),
-        sum(1 for b in boundaries if b["type"] == "section"),
-    )
-
-    for b in boundaries:
-        logger.info(
-            "  [%s] '%s' — pages %d to %d",
-            b["type"].upper(),
-            b["name"],
-            b["start_page"],
-            b["end_page"],
-        )
-
-    return boundaries
+    return "UNVERIFIED"
 
 
 # ---------------------------------------------------------------------------
-# Pass 2 — Value extraction
+# Section extraction — single AI call per section
 # ---------------------------------------------------------------------------
-def run_pass2_extract_label(
-    label_name: str,
-    start_page: int,
-    end_page: int,
+def extract_section(
+    pdf_path: Path,
+    boundary: SectionBoundary,
     pages_b64: list[str],
-    sequence: int,
 ) -> dict[str, Any]:
     """
-    Extract the value for a single label element.
+    Extract content from a single section using one AI API call.
+    Injects raw text as ground truth into the prompt.
 
     Returns:
-        Content block dict ready for the final JSON output
+        Section result dict with keys: section_name, labels, nested_sections,
+        raw_extracted, validation_flags
     """
-    call_label = f"Pass2-Label[{sequence}]-'{label_name}'-pp{start_page}-{end_page}"
+    section_name = boundary.canonical_name
+    start_page = boundary.start_page
+    end_page = boundary.end_page
 
-    prompt_template = _load_prompt("PASS2_LABEL_PROMPT.txt")
+    call_label = f"Section-[{section_name}]-pp{start_page}-{end_page}"
+    logger.info("  Extracting '%s' (pages %d–%d)", section_name, start_page, end_page)
+
+    # Step A — Extract raw text (zero cost, ground truth)
+    raw_text = extract_raw_text_for_pages(pdf_path, start_page, end_page)
+    logger.info("  Raw text: %d chars", len(raw_text))
+
+    # Step B — Load section-specific prompt and inject variables
+    prompt_template = _load_section_prompt(section_name)
     prompt = (
         prompt_template
-        .replace("{label_name}", label_name)
         .replace("{start_page}", str(start_page))
         .replace("{end_page}", str(end_page))
+        .replace("{raw_text}", raw_text)
     )
 
+    # Step C — Get page images for this section
     page_images = get_page_images_for_range(pages_b64, start_page, end_page)
+    if not page_images:
+        logger.warning("  No page images for '%s' — skipping.", section_name)
+        return _empty_section_result(section_name, start_page, end_page)
 
+    # Step D — Call AI
     try:
-        raw_response = call_ai_api(
+        raw_response, usage = call_ai_api(
             prompt=prompt,
             page_images_b64=page_images,
-            max_tokens=PASS2_MAX_TOKENS,
+            max_tokens=SECTION_MAX_TOKENS,
             call_label=call_label,
         )
-        parsed = parse_json_response(raw_response, call_label=call_label)
-        value = parsed.get("value")
-
         logger.info(
-            "  [%d] LABEL '%s' — extracted (value length: %s chars)",
-            sequence,
-            label_name,
-            len(str(value)) if value is not None else "null",
+            "  [%s] tokens — prompt: %d, completion: %d",
+            section_name, usage["prompt_tokens"], usage["completion_tokens"],
         )
+        parsed = parse_json_response(raw_response, call_label=call_label)
 
     except Exception as exc:
-        logger.warning(
-            "  [%d] LABEL '%s' — extraction failed, setting value to null. Error: %s",
-            sequence,
-            label_name,
-            exc,
-        )
-        value = None
+        logger.error("  [%s] extraction failed: %s", section_name, exc)
+        return _empty_section_result(section_name, start_page, end_page, error=str(exc))
+
+    # Step E — Validate extracted values against raw text
+    labels = parsed.get("labels", {})
+    nested_sections = parsed.get("nested_sections", [])
+    validation_flags: list[dict] = []
+
+    validated_labels: dict[str, Any] = {}
+    for label_name, value in labels.items():
+        # Skip internal note keys from prompt examples
+        if label_name.startswith("_"):
+            continue
+        confidence = validate_value_against_raw_text(value, raw_text, label_name)
+        validated_labels[label_name] = {
+            "value": value,
+            "confidence": confidence,
+        }
+        if confidence == "UNVERIFIED":
+            validation_flags.append({
+                "label": label_name,
+                "section": section_name,
+                "page": start_page,
+                "status": "UNVERIFIED",
+                "extracted_value": str(value)[:200],
+                "note": "Extracted value not found in raw PDF text — possible hallucination",
+            })
+            logger.warning(
+                "  ⚠️  UNVERIFIED: [%s] '%s' — value not in raw text",
+                section_name, label_name,
+            )
+        elif confidence == "NULL":
+            logger.debug("  NULL: [%s] '%s'", section_name, label_name)
+        else:
+            logger.debug("  ✅ VERIFIED: [%s] '%s'", section_name, label_name)
+
+    logger.info(
+        "  [%s] — %d labels extracted: %d verified, %d unverified, %d null",
+        section_name,
+        len(validated_labels),
+        sum(1 for v in validated_labels.values() if v["confidence"] == "VERIFIED"),
+        sum(1 for v in validated_labels.values() if v["confidence"] == "UNVERIFIED"),
+        sum(1 for v in validated_labels.values() if v["confidence"] == "NULL"),
+    )
 
     return {
-        "sequence": sequence,
-        "type": "label_value",
+        "section_name": section_name,
         "start_page": start_page,
         "end_page": end_page,
-        "label": label_name,
-        "value": value,
+        "status": "found",
+        "validated_labels": validated_labels,
+        "nested_sections": nested_sections,
+        "validation_flags": validation_flags,
+        "underwriters": parsed.get("underwriters", []),
     }
 
 
-def run_pass2_extract_section(
+def _empty_section_result(
     section_name: str,
-    start_page: int,
-    end_page: int,
-    pages_b64: list[str],
-    sequence: int,
+    start_page: Optional[int],
+    end_page: Optional[int],
+    error: str = "",
 ) -> dict[str, Any]:
-    """
-    Extract the structured content for a single section element.
-
-    Returns:
-        Content block dict ready for the final JSON output
-    """
-    call_label = f"Pass2-Section[{sequence}]-'{section_name}'-pp{start_page}-{end_page}"
-
-    prompt_template = _load_prompt("PASS2_SECTION_PROMPT.txt")
-    prompt = (
-        prompt_template
-        .replace("{section_name}", section_name)
-        .replace("{start_page}", str(start_page))
-        .replace("{end_page}", str(end_page))
-    )
-
-    page_images = get_page_images_for_range(pages_b64, start_page, end_page)
-
-    try:
-        raw_response = call_ai_api(
-            prompt=prompt,
-            page_images_b64=page_images,
-            max_tokens=PASS2_MAX_TOKENS,
-            call_label=call_label,
-        )
-        parsed = parse_json_response(raw_response, call_label=call_label)
-        value = parsed.get("value", {})
-
-        logger.info(
-            "  [%d] SECTION '%s' — extracted (%d top-level keys)",
-            sequence,
-            section_name,
-            len(value) if isinstance(value, dict) else 0,
-        )
-
-    except Exception as exc:
-        logger.warning(
-            "  [%d] SECTION '%s' — extraction failed, setting value to null. Error: %s",
-            sequence,
-            section_name,
-            exc,
-        )
-        value = None
-
     return {
-        "sequence": sequence,
-        "type": "section",
+        "section_name": section_name,
         "start_page": start_page,
         "end_page": end_page,
-        "label": section_name,
-        "value": value,
+        "status": "error" if error else "empty",
+        "validated_labels": {},
+        "nested_sections": [],
+        "validation_flags": [],
+        "underwriters": [],
+        "error": error,
     }
 
 
 # ---------------------------------------------------------------------------
 # Final JSON assembly
 # ---------------------------------------------------------------------------
-def assemble_output_json(
+def assemble_final_json(
     source_file: str,
     total_pages: int,
-    content_blocks: list[dict],
+    section_results: list[dict],
+    top_tier_boundaries: list[SectionBoundary],
 ) -> dict:
-    """Assemble the final output JSON document."""
+    """
+    Assemble 8 section JSONs into the final document JSON.
+
+    key_fields — all labels across document, flat, with confidence flag
+    sections   — full section tree
+    validation_report — all unverified flags for human review
+    """
+    key_fields: list[dict] = []
+    sections_output: list[dict] = []
+    all_validation_flags: list[dict] = []
+
+    for result in section_results:
+        section_name = result["section_name"]
+        start_page = result["start_page"]
+        end_page = result["end_page"]
+        status = result["status"]
+        validated_labels = result.get("validated_labels", {})
+        nested_sections = result.get("nested_sections", [])
+        validation_flags = result.get("validation_flags", [])
+        underwriters = result.get("underwriters", [])
+
+        all_validation_flags.extend(validation_flags)
+
+        # Build flat key_fields from this section's labels
+        for label_name, label_data in validated_labels.items():
+            # Skip internal note keys injected by prompt examples
+            if label_name.startswith("_"):
+                continue
+            value = label_data.get("value")
+            confidence = label_data.get("confidence", "UNKNOWN")
+            # Determine page — use start_page as best estimate
+            # (we don't do per-label page tracking in v4 for simplicity)
+            key_fields.append({
+                "label": label_name,
+                "value": value,
+                "page": start_page,
+                "section": section_name,
+                "confidence": confidence,
+            })
+
+        # Build section content object (labels as flat key->value)
+        # Strip internal _note keys injected by prompt examples
+        section_content: dict[str, Any] = {
+            label_name: label_data.get("value")
+            for label_name, label_data in validated_labels.items()
+            if not label_name.startswith("_")
+        }
+
+        # Add underwriters to content if present
+        if underwriters:
+            section_content["_underwriters"] = underwriters
+
+        section_entry: dict[str, Any] = {
+            "name": section_name,
+            "start_page": start_page,
+            "end_page": end_page,
+            "status": status,
+            "content": section_content,
+            "nested_sections": nested_sections,
+        }
+        if result.get("error"):
+            section_entry["error"] = result["error"]
+
+        sections_output.append(section_entry)
+
+    # Add not_found sections from boundaries
+    found_names = {r["section_name"] for r in section_results}
+    for boundary in top_tier_boundaries:
+        if boundary.canonical_name not in found_names and boundary.status == "not_found":
+            sections_output.append({
+                "name": boundary.canonical_name,
+                "start_page": None,
+                "end_page": None,
+                "status": "not_found",
+                "content": {},
+                "nested_sections": [],
+            })
+
+    # Validation summary
+    total_labels = len(key_fields)
+    verified = sum(1 for f in key_fields if f["confidence"] == "VERIFIED")
+    unverified = sum(1 for f in key_fields if f["confidence"] == "UNVERIFIED")
+    null_values = sum(1 for f in key_fields if f["confidence"] == "NULL")
+    skipped = sum(1 for f in key_fields if f["confidence"] == "SKIPPED")
+
     return {
         "document": {
             "source_file": source_file,
             "extracted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
             "total_pages_processed": total_pages,
             "extraction_model": AZURE_AI_MODEL_NAME,
-            "extraction_version": "1.0",
+            "extraction_version": "4.0",
+            "validation_summary": {
+                "total_labels": total_labels,
+                "verified": verified,
+                "unverified": unverified,
+                "null_values": null_values,
+                "skipped_nested": skipped,
+                "flagged_for_review": len(all_validation_flags),
+            },
         },
-        "content": content_blocks,
+        "key_fields": key_fields,
+        "sections": sections_output,
+        "validation_report": all_validation_flags,
     }
 
 
 def save_output_json(output_json: dict, source_pdf_path: Path) -> Path:
-    """Save the output JSON to the output directory."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    output_filename = source_pdf_path.stem + ".json"
-    output_path = OUTPUT_DIR / output_filename
+    output_path = OUTPUT_DIR / (source_pdf_path.stem + ".json")
     output_path.write_text(
         json.dumps(output_json, indent=2, ensure_ascii=False),
         encoding="utf-8",
@@ -577,90 +642,83 @@ def save_output_json(output_json: dict, source_pdf_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 def extract_pdf(pdf_path: Path) -> Path:
     """
-    Full extraction pipeline for a single PDF.
-
-    Args:
-        pdf_path: Path to the PDF file to process
-
-    Returns:
-        Path to the output JSON file
-
-    Raises:
-        ValueError: On PDF rendering failure or Pass 1 failure (dead-letter worthy)
-        RuntimeError: On API configuration errors
+    Full 5-step extraction pipeline.
+    Each of the 8 sections is extracted independently then assembled.
     """
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
     logger.info("=" * 60)
-    logger.info("Starting extraction: %s", pdf_path.name)
+    logger.info("Starting extraction v4.0: %s", pdf_path.name)
     logger.info("=" * 60)
 
     start_time = time.perf_counter()
 
-    # Step 1 — Render pages, then process only first 10 pages
+    # ── Step 1: Section boundary detection (code, no AI) ──────────────────
+    logger.info("STEP 1 — Code-based section boundary detection")
+    top_tier_boundaries = get_section_boundaries(pdf_path)
+
+    found = [b for b in top_tier_boundaries if b.status == "found"]
+    missing = [b.canonical_name for b in top_tier_boundaries if b.status == "not_found"]
+
+    logger.info("  Sections found: %d | Missing: %d", len(found), len(missing))
+    for b in found:
+        logger.info(
+            "  ✅ %-45s pages %d–%d (%dp)",
+            b.canonical_name, b.start_page, b.end_page, b.page_count or 0,
+        )
+    for name in missing:
+        logger.warning("  ❌ %s — NOT FOUND", name)
+
+    # ── Step 1b: Render all pages once ────────────────────────────────────
+    logger.info("STEP 1b — Rendering all pages")
     pages_b64 = render_pdf_pages_to_base64(pdf_path)
-    pages_b64 = pages_b64[0:5]  # For testing, process only pages 3 and 4 (1-indexed)
-    logger.info("Processing first %d pages only.", len(pages_b64))
     total_pages = len(pages_b64)
 
-    # Step 2 — Pass 1: Boundary detection
-    boundaries = run_pass1_boundary_detection(pages_b64)
+    # ── Steps 2-4: Extract + validate each section ─────────────────────
+    logger.info("STEPS 2-4 — Extract and validate each section (%d sections)", len(found))
+    section_results: list[dict] = []
 
-    # Step 3 — Pass 2: Value extraction for each boundary
-    logger.info("=== PASS 2: Value Extraction (%d elements) ===", len(boundaries))
-    content_blocks: list[dict] = []
+    for i, boundary in enumerate(found, start=1):
+        logger.info(
+            "  [%d/%d] Processing section: %s",
+            i, len(found), boundary.canonical_name,
+        )
+        result = extract_section(
+            pdf_path=pdf_path,
+            boundary=boundary,
+            pages_b64=pages_b64,
+        )
+        section_results.append(result)
 
-    for sequence, boundary in enumerate(boundaries, start=1):
-        element_type = boundary["type"]
-        name = boundary["name"]
-        start_page = boundary["start_page"]
-        end_page = boundary["end_page"]
-
-        if element_type == "label":
-            block = run_pass2_extract_label(
-                label_name=name,
-                start_page=start_page,
-                end_page=end_page,
-                pages_b64=pages_b64,
-                sequence=sequence,
-            )
-        elif element_type == "section":
-            block = run_pass2_extract_section(
-                section_name=name,
-                start_page=start_page,
-                end_page=end_page,
-                pages_b64=pages_b64,
-                sequence=sequence,
-            )
-        else:
-            logger.warning(
-                "Unknown element type '%s' for '%s' — skipping.",
-                element_type,
-                name,
-            )
-            continue
-
-        content_blocks.append(block)
-
-    # Step 4 — Assemble and save
-    output_json = assemble_output_json(
+    # ── Step 5: Assemble final JSON ────────────────────────────────────────
+    logger.info("STEP 5 — Assembling final JSON")
+    output_json = assemble_final_json(
         source_file=pdf_path.name,
         total_pages=total_pages,
-        content_blocks=content_blocks,
+        section_results=section_results,
+        top_tier_boundaries=top_tier_boundaries,
     )
 
     output_path = save_output_json(output_json, pdf_path)
 
     elapsed = time.perf_counter() - start_time
+    val = output_json["document"]["validation_summary"]
+
     logger.info("=" * 60)
+    logger.info("Extraction complete: %s | %.1f seconds", pdf_path.name, elapsed)
     logger.info(
-        "Extraction complete: %s | %d elements | %.1f seconds",
-        pdf_path.name,
-        len(content_blocks),
-        elapsed,
+        "  Labels: %d total | %d verified | %d unverified | %d null",
+        val["total_labels"], val["verified"], val["unverified"], val["null_values"],
     )
-    logger.info("Output: %s", output_path.resolve())
+    logger.info("  Flagged for review: %d", val["flagged_for_review"])
+    logger.info("  Output: %s", output_path.resolve())
+    logger.info(
+        "  Tokens — Prompt: %d | Completion: %d | Total: %d",
+        token_tracker["prompt_tokens"],
+        token_tracker["completion_tokens"],
+        token_tracker["total_tokens"],
+    )
     logger.info("=" * 60)
 
     return output_path
@@ -682,11 +740,11 @@ def main() -> None:
         print(f"\nSuccess. Output: {output_path.resolve()}")
         sys.exit(0)
     except (ValueError, FileNotFoundError) as exc:
-        logger.error("Document-level failure (dead-letter): %s", exc)
+        logger.error("Document failure: %s", exc)
         print(f"\nFailed: {exc}")
         sys.exit(2)
     except RuntimeError as exc:
-        logger.error("Configuration or API error: %s", exc)
+        logger.error("API/config error: %s", exc)
         print(f"\nError: {exc}")
         sys.exit(3)
 

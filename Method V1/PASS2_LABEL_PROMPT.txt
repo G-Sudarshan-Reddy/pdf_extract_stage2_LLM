@@ -16,10 +16,21 @@ through to the end of page {end_page}.
 The value ends at page {end_page} because that is where the next element begins.
 Capture everything between this label and that boundary as the value.
 
+SAME-PAGE DISAMBIGUATION:
+When multiple labels appear on the same page, extract ONLY the value
+for "{label_name}" — the text in the right column that directly corresponds
+to this specific label on the left.
+Stop extracting when you reach the next label (identified by bold text
+ending with ":" on the left side) or the next section header.
+Do not capture content belonging to other labels on the same page.
+
+CRITICAL FIX — THE COLON RULE:
+Any bold, left-aligned text ending with a colon ":" is ALWAYS a label, even if it appears inside a section or on the same page as a section header. This includes "SIGNING PROVISIONS:", "ORDER HEREON:", "BASIS OF WRITTEN LINES:", "WRITTEN LINES:" and similar. Always extract the value for such labels as a flat string. Never return null unless the right column is genuinely empty.
+
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 HOW TO FORMAT THE VALUE
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-The value MUST be returned as a SINGLE STRING — not an object, not an array.
+The value MUST be returned as a SINGLE STRING with the line breaks — not an object, not an array.
 
 Even if the value contains:
 - Numbered items: i), ii), iii) or 1. 2. 3.

@@ -1,0 +1,38 @@
+      "nested_sections": [
+        {
+          "name": "RISK DETAILS - WORDING",
+          "start_page": 5,
+          "end_page": 34,
+          "content": "[Full wording content from pages 5 to 34, including SECTION 1 – WTW Exhibition Wording, INSTITUTE WAR CLAUSES (CARGO), INSTITUTE STRIKES CLAUSES (CARGO), INSTITUTE CARGO CLAUSES (AIR), INSTITUTE WAR CLAUSES (AIR CARGO), INSTITUTE STRIKES CLAUSES (AIR CARGO), INSTITUTE WAR CLAUSES (Sendings by Post), Limited Cyber Coverage Clause (Targeted Cyber Attack Write-Back), TERMINATION OF TRANSIT CLAUSE (TERRORISM), SECTION 2 - TERRORISM, CONDITIONS APPLICABLE TO SECTIONS 1 & 2, Territorial Exclusion: Belarus, Russia and Ukraine, Communicable Disease Endorsement, SERVICE OF SUIT CLAUSE, PREMIUM PAYMENT CLAUSE]",
+          "labels": {},
+          "nested_sections": []
+        }
+      ]
+
+
+1. Before the model complies the JSON like above I want the above to be flagged in the metadata
+{
+  "document": {
+    "source_file": "HISCOX-#76450466-v1-WHITNEY_MUSUEM_OF_AMERICAN_ART_Part1.pdf",
+    "extracted_at": "2026-03-31T11:21:29.000Z",
+    "total_pages_processed": 72,
+    "extraction_model": "gpt-4.1-522004",
+    "extraction_version": "4.0",
+    "validation_summary": {
+      "total_labels": 63,
+      "verified": 63,
+      "unverified": 0,
+      "null_values": 0,
+      "skipped_nested": 0,
+      "flagged_for_review": 0,
+      "long pages": [SECTION 1 – WTW Exhibition Wording, INSTITUTE WAR CLAUSES (CARGO), INSTITUTE STRIKES CLAUSES (CARGO), INSTITUTE CARGO CLAUSES (AIR), INSTITUTE WAR CLAUSES (AIR CARGO), INSTITUTE STRIKES CLAUSES (AIR CARGO), INSTITUTE WAR CLAUSES (Sendings by Post), Limited Cyber Coverage Clause (Targeted Cyber Attack Write-Back), TERMINATION OF TRANSIT CLAUSE (TERRORISM), SECTION 2 - TERRORISM, CONDITIONS APPLICABLE TO SECTIONS 1 & 2, Territorial Exclusion: Belarus, Russia and Ukraine, Communicable Disease Endorsement, SERVICE OF SUIT CLAUSE, PREMIUM PAYMENT CLAUSE]
+    }
+
+2. Then before saving the JSON I need a "def function" to loop through the "long pages" and take all the null_values
+3. Extract the text between each values for example:
+    - Text between: SECTION 1 – WTW Exhibition Wording and INSTITUTE WAR CLAUSES (CARGO) will be stored against "SECTION 1 – WTW Exhibition Wording"
+    - Text between: INSTITUTE WAR CLAUSES (CARGO) and INSTITUTE STRIKES CLAUSES (CARGO) will be stored against "INSTITUTE STRIKES CLAUSES (CARGO)"
+    - If its the last element in the list then extract the text from that element to end of the page mentioned in "[Full wording content from pages 5 to 34, including SECTION 1 – WTW Exhibition Wording, INSTITUTE WAR CLAUSES (CARGO), INSTITUTE STRIKES CLAUSES (CARGO), INSTITUTE CARGO CLAUSES (AIR), INSTITUTE WAR CLAUSES (AIR CARGO), INSTITUTE STRIKES CLAUSES (AIR CARGO), INSTITUTE WAR CLAUSES (Sendings by Post), Limited Cyber Coverage Clause (Targeted Cyber Attack Write-Back), TERMINATION OF TRANSIT CLAUSE (TERRORISM), SECTION 2 - TERRORISM, CONDITIONS APPLICABLE TO SECTIONS 1 & 2, Territorial Exclusion: Belarus, Russia and Ukraine, Communicable Disease Endorsement, SERVICE OF SUIT CLAUSE, PREMIUM PAYMENT CLAUSE]"
+        which is Text between: PREMIUM PAYMENT CLAUSE to end of Page 34 or until the you find any section header in page 34
+
+4. Finally compile them back to there respective placeholders in Risk Details Section
