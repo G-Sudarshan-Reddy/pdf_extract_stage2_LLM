@@ -41,10 +41,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 import fitz  # pymupdf
+import pdfplumber
 import requests
+from collections import defaultdict
 from dotenv import load_dotenv
 
 from pdf_section_finder import get_section_boundaries, SectionBoundary
+from output_from_riskdetails_examination_function import extract_wording_sections
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -53,6 +56,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
     datefmt="%Y-%m-%dT%H:%M:%S",
+    stream=sys.stdout,
 )
 logger = logging.getLogger("Phase4Extract")
 
@@ -66,7 +70,7 @@ AZURE_AI_MODEL_NAME: str = os.getenv("AZURE_AI_MODEL_NAME", "")
 AZURE_AI_API_KEY: str = os.getenv("AZURE_AI_API_KEY", "")
 
 RENDER_DPI: int = 200
-SECTION_MAX_TOKENS: int = 8000
+SECTION_MAX_TOKENS: int = 16000
 API_RETRY_COUNT: int = 3
 API_RETRY_DELAY_SECONDS: int = 5
 TEMPERATURE: float = 0.0
@@ -313,7 +317,6 @@ def _clean_json(raw: str) -> str:
         raw = "\n".join(lines).strip()
     return raw
 
-
 def parse_json_response(raw: str, call_label: str) -> dict:
     cleaned = _clean_json(raw)
     try:
@@ -375,6 +378,320 @@ def validate_value_against_raw_text(
         return "VERIFIED"
 
     return "UNVERIFIED"
+
+
+# ---------------------------------------------------------------------------
+# Long nested section extraction — pdfplumber-based (no AI cost)
+# ---------------------------------------------------------------------------
+_BOLD_HINTS = ("bold", "black", "heavy", "semibold", "demi")
+
+
+def _is_bold_font(fontname: str) -> bool:
+    return any(h in (fontname or "").lower() for h in _BOLD_HINTS)
+
+
+def _is_date_only_text(text: str) -> bool:
+    """Return True if every non-empty line in *text* is a date string."""
+    lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
+    if not lines:
+        return False
+    date_patterns = [
+        r'^\d{1,2}/\d{1,2}/\d{2,4}$',
+        r'^\d{4}-\d{1,2}-\d{1,2}$',
+        r'^\d{1,2}\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}$',
+        r'^\d{1,2}\s+\w+\s+\d{4}$',
+    ]
+    for line in lines:
+        if not any(re.match(p, line, re.IGNORECASE) for p in date_patterns):
+            return False
+    return True
+
+
+def _extract_bold_upper_headings(
+    pdf_path: Path,
+    start_page: int,
+    end_page: int,
+    footer_height: int = 80,
+    y_tolerance: int = 2,
+) -> list[dict]:
+    """Extract bold uppercase heading lines from a page range using pdfplumber."""
+    results: list[dict] = []
+    with pdfplumber.open(str(pdf_path)) as pdf:
+        total_pages = len(pdf.pages)
+        s = max(1, start_page)
+        e = min(end_page, total_pages)
+
+        for pnum in range(s, e + 1):
+            page = pdf.pages[pnum - 1]
+            body = page.within_bbox((0, 0, page.width, page.height - footer_height))
+            chars = body.chars
+
+            lines: dict[float, list] = defaultdict(list)
+            for ch in chars:
+                y_center = (ch["top"] + ch["bottom"]) / 2
+                y_key = round(y_center / y_tolerance) * y_tolerance
+                lines[y_key].append(ch)
+
+            for _, line_chars in lines.items():
+                line_chars = sorted(line_chars, key=lambda c: c["x0"])
+                line_text = "".join(c["text"] for c in line_chars).strip()
+
+                if not line_text or not any(ch.isalpha() for ch in line_text):
+                    continue
+
+                letters_only = "".join(ch for ch in line_text if ch.isalpha())
+                if not letters_only.isupper():
+                    continue
+
+                has_nonbold_letter = any(
+                    c["text"].isalpha() and not _is_bold_font(c.get("fontname", ""))
+                    for c in line_chars
+                )
+                if has_nonbold_letter:
+                    continue
+
+                results.append({"page": pnum, "text": line_text})
+    return results
+
+
+def _extract_sections_between_headings(
+    pdf_path: Path,
+    headings: list[dict],
+    start_page: int,
+    end_page: int,
+    footer_height: int = 80,
+) -> list[dict]:
+    """Extract text between consecutive headings, returning list of {from_word, text}."""
+    page_start_offset: dict[int, int] = {}
+    page_end_offset: dict[int, int] = {}
+    combined_text = ""
+
+    with pdfplumber.open(str(pdf_path)) as pdf:
+        total_pages = len(pdf.pages)
+        for p in range(max(1, start_page), min(end_page, total_pages) + 1):
+            page_start_offset[p] = len(combined_text)
+            page = pdf.pages[p - 1]
+            body = page.within_bbox((0, 0, page.width, page.height - footer_height))
+            page_text = body.extract_text() or ""
+            combined_text += page_text + "\n"
+            page_end_offset[p] = len(combined_text)
+
+    sections: list[dict] = []
+    search_cursor = 0
+
+    for i, curr in enumerate(headings):
+        curr_word = curr["text"]
+        curr_page = curr["page"]
+
+        curr_pos = combined_text.find(curr_word, search_cursor)
+        if curr_pos == -1:
+            curr_pos = combined_text.find(curr_word, page_start_offset.get(curr_page, 0))
+
+        if curr_pos == -1:
+            sections.append({"from_word": curr_word, "text": "null"})
+            continue
+
+        content_start = curr_pos + len(curr_word)
+
+        if i + 1 < len(headings):
+            next_word = headings[i + 1]["text"]
+            next_pos = combined_text.find(next_word, content_start)
+            if next_pos == -1:
+                extracted = "null"
+            else:
+                extracted = combined_text[content_start:next_pos].strip()
+                if not extracted:
+                    extracted = "null"
+        else:
+            extracted = combined_text[content_start:page_end_offset.get(end_page, len(combined_text))].strip()
+            if not extracted:
+                extracted = "null"
+
+        sections.append({"from_word": curr_word, "text": extracted})
+        search_cursor = content_start
+
+    return sections
+
+
+def _extract_long_section_content(
+    pdf_path: Path,
+    start_page: int,
+    end_page: int,
+    footer_height: int = 80,
+) -> str:
+    """
+    For nested sections spanning many pages, extract full content using
+    pdfplumber bold-heading detection and text-between-headings extraction.
+    Filters out headings whose extracted text is null, < 20 chars, or date-only.
+    Returns a formatted content string: "HEADING\\ntext\\n\\nHEADING\\ntext\\n..."
+    """
+    logger.info(
+        "  Long-section pdfplumber extraction: pages %d–%d", start_page, end_page
+    )
+
+    # Step 1: Extract bold uppercase headings
+    headings = _extract_bold_upper_headings(pdf_path, start_page, end_page, footer_height)
+    if not headings:
+        logger.warning("  No bold uppercase headings found in pages %d–%d", start_page, end_page)
+        return ""
+
+    logger.info("  Found %d bold uppercase headings", len(headings))
+
+    # Step 2: First pass — extract text between headings to identify exclusions
+    raw_sections = _extract_sections_between_headings(
+        pdf_path, headings, start_page, end_page, footer_height
+    )
+
+    # Step 3: Identify headings to exclude (null, short, or date-only text)
+    exclude_keys: set[str] = set()
+    for row in raw_sections:
+        text = row.get("text", "")
+        cleaned = " ".join((text or "").split())
+        if text == "null" or len(cleaned) < 20 or _is_date_only_text(text):
+            exclude_keys.add(row["from_word"])
+
+    if exclude_keys:
+        logger.info("  Excluding %d headings: %s", len(exclude_keys), sorted(exclude_keys))
+
+    # Step 4: Filter headings and re-extract
+    filtered_headings = [h for h in headings if h["text"] not in exclude_keys]
+    logger.info("  Headings after filtering: %d", len(filtered_headings))
+
+    if not filtered_headings:
+        return ""
+
+    sections = _extract_sections_between_headings(
+        pdf_path, filtered_headings, start_page, end_page, footer_height
+    )
+
+    # Step 5: Format as content string
+    parts: list[str] = []
+    for sec in sections:
+        heading = sec["from_word"]
+        text = sec["text"]
+        if text and text != "null":
+            parts.append(f"{heading}\n{text}")
+        else:
+            parts.append(heading)
+
+    content = "\n\n".join(parts)
+    logger.info("  Extracted %d chars of content from %d sections", len(content), len(sections))
+    return content
+
+
+def _content_to_text(content: Any) -> str:
+    """Flatten nested content into text for stub detection and logging."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        return "\n".join(
+            part for part in (_content_to_text(value) for value in content.values()) if part.strip()
+        )
+    if isinstance(content, list):
+        return "\n".join(
+            part for part in (_content_to_text(value) for value in content) if part.strip()
+        )
+    return str(content)
+
+
+def _is_stub_content(content: Any, start_page: int, end_page: int) -> bool:
+    """Detect if content is a placeholder/stub rather than actual extracted text."""
+    cleaned = _content_to_text(content).strip()
+    if not cleaned:
+        return True
+    # Pattern: "Full clause text as per pages X-Y." or similar AI placeholders
+    if re.match(r'(?i)full\s+.{0,40}text\s+as\s+per\s+', cleaned):
+        return True
+    if re.match(r'(?i)^(see|refer\s+to)\s+(pages?|section|document)', cleaned):
+        return True
+    # Very short content for multi-page sections (< 200 chars for 2+ pages)
+    page_span = max(1, (end_page or 0) - (start_page or 0) + 1)
+    if len(cleaned) < 200 and page_span >= 2:
+        return True
+    return False
+
+
+def _extract_pages_text(
+    pdf_path: Path,
+    start_page: int,
+    end_page: int,
+    footer_height: int = 80,
+) -> str:
+    """Extract full text from a page range using pdfplumber (simple, no heading detection)."""
+    parts: list[str] = []
+    with pdfplumber.open(str(pdf_path)) as pdf:
+        total_pages = len(pdf.pages)
+        s = max(1, start_page)
+        e = min(end_page, total_pages)
+        for pnum in range(s, e + 1):
+            page = pdf.pages[pnum - 1]
+            body = page.within_bbox((0, 0, page.width, page.height - footer_height))
+            text = body.extract_text() or ""
+            if text.strip():
+                parts.append(text.strip())
+    return "\n\n".join(parts)
+
+
+def _enrich_long_nested_sections(
+    pdf_path: Path,
+    nested_sections: list[dict],
+    parent_start_page: Optional[int] = None,
+    parent_end_page: Optional[int] = None,
+) -> list[dict]:
+    """
+    For each nested section, check if the AI returned stub/placeholder content.
+    If so, replace with actual text extracted via pdfplumber.
+
+    Strategy per section:
+    - Detect stub content (short placeholders like "Full clause text as per pages X-Y.")
+    - For sections spanning > 5 pages: use heading-based extraction for structure
+    - For smaller sections or when heading-based returns nothing: extract full page text
+    - Recurse into children
+
+    Returns the (possibly enriched) nested_sections list.
+    """
+    if not nested_sections:
+        return nested_sections
+
+    for ns in nested_sections:
+        sp = ns.get("start_page")
+        ep = ns.get("end_page")
+        content = ns.get("content", "")
+        content_text = _content_to_text(content)
+
+        if sp and ep and _is_stub_content(content, sp, ep):
+            logger.info(
+                "  Nested '%s' (pp %d–%d) has stub content (%d chars) — extracting with pdfplumber",
+                ns.get("name", "?"), sp, ep, len(content_text),
+            )
+
+            extracted = ""
+            # For larger sections, try heading-based extraction for better structure
+            if (ep - sp + 1) > 5:
+                extracted = _extract_long_section_content(pdf_path, sp, ep)
+
+            # Fall back to full page text if heading-based returns nothing
+            if not extracted:
+                extracted = _extract_pages_text(pdf_path, sp, ep)
+
+            if extracted:
+                ns["content"] = extracted
+                logger.info(
+                    "  Extracted %d chars for '%s'", len(extracted), ns.get("name", "?"),
+                )
+
+        # Recurse into children
+        children = ns.get("nested_sections")
+        if children:
+            ns["nested_sections"] = _enrich_long_nested_sections(
+                pdf_path, children,
+                parent_start_page=ns.get("start_page"),
+                parent_end_page=ns.get("end_page"),
+            )
+
+    return nested_sections
 
 
 # ---------------------------------------------------------------------------
@@ -479,6 +796,47 @@ def extract_section(
         sum(1 for v in validated_labels.values() if v["confidence"] == "NULL"),
     )
 
+    # Step F-pre — For RISK DETAILS: call wording extraction function
+    if section_name == "RISK DETAILS":
+        wording_start = parsed.get("wording_start_page")
+        if wording_start and isinstance(wording_start, int):
+            logger.info(
+                "  Wording pages detected at page %d — calling extract_wording_sections()",
+                wording_start,
+            )
+            wording_result = extract_wording_sections(
+                pdf_path=pdf_path,
+                start_page=wording_start,
+                end_page=end_page,
+            )
+            nested_sections = [wording_result]
+        else:
+            logger.info("  No wording_start_page returned — no wording sections to extract")
+            nested_sections = []
+
+    # Step F — Enrich long nested sections with pdfplumber extraction
+    nested_sections = _enrich_long_nested_sections(
+        pdf_path, nested_sections,
+        parent_start_page=start_page, parent_end_page=end_page,
+    )
+
+    # --- CUSTOM: Always include output_from_riskdetails_examination_function in RISK DETAILS section ---
+    extra_fields = {}
+    if section_name == "RISK DETAILS":
+        try:
+            # Import here to avoid circular import issues if any
+            from output_from_riskdetails_examination_function import extract_wording_sections as examine_risk_details
+            extra_fields["output_from_riskdetails_examination_function"] = examine_risk_details(
+                pdf_path,
+                start_page,
+                end_page,
+                header_height=40,
+                footer_height=80,
+            )
+        except Exception as exc:
+            logger.error("  [RISK DETAILS] output_from_riskdetails_examination_function failed: %s", exc)
+            extra_fields["output_from_riskdetails_examination_function"] = {"error": str(exc)}
+
     return {
         "section_name": section_name,
         "start_page": start_page,
@@ -488,6 +846,7 @@ def extract_section(
         "nested_sections": nested_sections,
         "validation_flags": validation_flags,
         "underwriters": parsed.get("underwriters", []),
+        **extra_fields,
     }
 
 

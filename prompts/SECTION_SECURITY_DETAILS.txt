@@ -72,6 +72,21 @@ OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
       "nested_sections": []
     },
     {
+      "name": "(Re)insurers Liability Clause",
+      "content": "full prose text",
+      "labels": {
+        "(Re)insurer’s liability several not joint": "full prose text",
+        "Proportion of liability": "full prose text"
+      },
+      "nested_sections": []
+    },
+    {
+      "name": "Mode Of Execution Clause",
+      "content": "full prose text",
+      "labels": {},
+      "nested_sections": []
+    },
+    {
       "name": "INFORMATION ABOUT THE INSURER",
       "content": "full prose text",
       "labels": {},

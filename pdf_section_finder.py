@@ -69,6 +69,21 @@ class SectionBoundary:
 class BoldLine:
     text: str
     font_size: float
+    x0: float
+    x1: float
+    y0: float
+    y1: float
+
+
+@dataclass
+class PageLine:
+    text: str
+    x0: float
+    x1: float
+    y0: float
+    y1: float
+    is_all_bold: bool
+    font_size: float
 
 
 # ---------------------------------------------------------------------------
@@ -86,12 +101,14 @@ SECTION_PATTERNS: list[tuple[str, list[str]]] = [
         "RISK DETAILS",
         [
             r"^(?:\d+[\.\s]+)?risk\s+details$",
+            r"^(?:\d+[\.\s]+)?risk\s+details\s*\(schedule\)$",
         ],
     ),
     (
         "INFORMATION",
         [
             r"^(?:\d+[\.\s]+)?information$",
+            r"^(?:\d+[\.\s]+)?information\s*section$",
         ],
     ),
     (
@@ -106,18 +123,28 @@ SECTION_PATTERNS: list[tuple[str, list[str]]] = [
             # Can appear alone or with prefix "Contract Administration..." on line above
             r"^(?:\d+[\.\s]+)?subscription\s+agreement$",
             r"^contract\s+administration\s+and\s+advisory\s+sections$",
+            r"^subscription\s+agreement\s+section$",
         ],
     ),
     (
         "FISCAL AND REGULATORY",
         [
             r"^(?:\d+[\.\s]+)?fiscal\s+and\s+regulatory$",
+            r"^(?:\d+[\.\s]+)?fiscal\s+and\s+regulatory\s+section$",
         ],
     ),
     (
         "BROKER REMUNERATION AND DEDUCTIONS",
         [
             r"^(?:\d+[\.\s]+)?broker\s+remuneration\s+and\s+deductions$",
+            r"^(?:\d+[\.\s]+)?broker\s+remuneration\s+&\s+deductions$",
+        ],
+    ),
+        (
+        "POST DOCUMENT",
+        [
+            r"^(?:\d+[\.\s]+)?gua\s+terrorism\s+risks\s+schedule$",
+            r"^(?:\d+[\.\s]+)?gua\s+terrorism\s+risks\s+schedule\s*–\s*November\s+\d{4}$",
         ],
     ),
 ]
@@ -153,7 +180,7 @@ def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
     result: dict[int, list[BoldLine]] = {}
 
     for page_num, page in enumerate(doc, start=1):
-        page_width = page.rect.width
+        page_lines: list[PageLine] = []
         bold_lines: list[BoldLine] = []
 
         # Get all text blocks with detailed span info
@@ -187,11 +214,38 @@ def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
 
                 line_text = " ".join(line_text_parts).strip()
 
-                if all_bold and line_text and line_font_sizes:
-                    bold_lines.append(BoldLine(
-                        text=line_text,
-                        font_size=max(line_font_sizes),
-                    ))
+                line_bbox = line.get("bbox")
+                if not line_bbox or len(line_bbox) != 4:
+                    continue
+
+                x0, y0, x1, y1 = (float(v) for v in line_bbox)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+
+                page_lines.append(PageLine(
+                    text=line_text,
+                    x0=x0,
+                    x1=x1,
+                    y0=y0,
+                    y1=y1,
+                    is_all_bold=all_bold,
+                    font_size=max(line_font_sizes),
+                ))
+
+        for page_line in page_lines:
+            if not page_line.is_all_bold:
+                continue
+            if not _is_horizontally_isolated_line(page_line, page_lines):
+                continue
+
+            bold_lines.append(BoldLine(
+                text=page_line.text,
+                font_size=page_line.font_size,
+                x0=page_line.x0,
+                x1=page_line.x1,
+                y0=page_line.y0,
+                y1=page_line.y1,
+            ))
 
         result[page_num] = bold_lines
 
@@ -207,6 +261,46 @@ def _is_bold(font_name: str, font_flags: int) -> bool:
         indicator in name_lower
         for indicator in ["bold", "heavy", "black", "semibold", "demibold"]
     )
+
+
+def _vertical_overlap_ratio(a: PageLine, b: PageLine) -> float:
+    overlap = max(0.0, min(a.y1, b.y1) - max(a.y0, b.y0))
+    min_height = min(a.y1 - a.y0, b.y1 - b.y0)
+    if min_height <= 0:
+        return 0.0
+    return overlap / min_height
+
+
+def _is_horizontally_isolated_line(target: PageLine, page_lines: list[PageLine]) -> bool:
+    """
+    A valid section header must be the only text-bearing line on its horizontal row.
+    If another line shares the same y-band but sits elsewhere on x-axis, reject it.
+    """
+    target_center = (target.y0 + target.y1) / 2.0
+
+    for other in page_lines:
+        if other is target:
+            continue
+
+        if not other.text.strip():
+            continue
+
+        other_center = (other.y0 + other.y1) / 2.0
+        same_row = (
+            abs(target_center - other_center) <= 1.5
+            or _vertical_overlap_ratio(target, other) >= 0.35
+        )
+        if not same_row:
+            continue
+
+        # Ignore tiny horizontal jitter where line fragments are effectively the same line.
+        same_horizontal_slot = abs(target.x0 - other.x0) <= 2.0 and abs(target.x1 - other.x1) <= 2.0
+        if same_horizontal_slot:
+            continue
+
+        return False
+
+    return True
 
 
 def _normalise_for_match(text: str) -> str:

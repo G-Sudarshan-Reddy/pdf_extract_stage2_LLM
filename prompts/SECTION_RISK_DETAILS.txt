@@ -8,8 +8,9 @@ RAW TEXT FROM THESE PAGES:
 ---
 
 YOUR TASK:
-Extract every label-value pair exactly as it appears in the document.
-Then identify and extract any wording sub-sections that follow the label-value pages.
+Extract every label-value pair from the label pages of this section.
+Identify where the label-value pairs end and the wording/clause pages begin.
+Report that boundary page number so the wording extraction function can be called.
 
 CRITICAL RULE — NO HALLUCINATION:
 Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT above.
@@ -18,8 +19,21 @@ Do NOT invent values. Do NOT use generic insurance language.
 Do NOT substitute approximate values. The raw text IS the ground truth.
 
 WHAT THIS SECTION CONTAINS:
-Pages 1-3 of this section: Dense label-value pairs (the "Risk Details" pages)
-Remaining pages: Wording sub-sections — RISK DETAILS - WORDING, DEEMED ORIGINAL WORDING, and clause sub-sections
+Pages {start_page} onward: Dense label-value pairs (the "Risk Details" pages)
+After label-value pairs end: Wording sub-sections (clause text, endorsements, institute clauses)
+The wording pages will be extracted separately by a dedicated function — do NOT attempt to
+extract wording pages yourself. Your job is label-value pairs only.
+
+HOW TO IDENTIFY THE WORDING BOUNDARY:
+The label-value pages end when you encounter the first full-page wording section header such as:
+- RISK DETAILS - WORDING
+- DEEMED ORIGINAL WORDING
+- BESPOKE OR AMENDED WORDING AND CLAUSES
+- SECTION 1 — (any title)
+- Any standalone centred header that introduces clause prose rather than label-value pairs
+
+When you find this boundary, record the page number as "wording_start_page".
+If no wording section is found within these pages, set "wording_start_page" to null.
 
 LABEL IDENTIFICATION RULES:
 - Bold text on the LEFT side with whitespace BELOW it in the left column
@@ -62,23 +76,21 @@ EXAMPLE LABELS (recognition guide only — not a complete list):
 - RECORDING, TRANSMITTING AND STORING INFORMATION
 - INSURER CONTRACT DOCUMENTATION
 
-WORDING SUB-SECTIONS (extract as nested sections):
-- RISK DETAILS - WORDING: extract as prose content
-- DEEMED ORIGINAL WORDING: extract with its own nested sub-sections
-  - Common sub-sections: INSURING CLAUSE, LIMIT OF INDEMNITY, TERMS AND CONDITIONS AS PRIMARY,
-    MAINTENANCE OF UNDERLYING INSURANCE(S), APPLICATION OF SALVAGE, NON-CANCELLATION,
-    MULTIPLE INSUREDS CONTRACT LIMITS, TIME ELEMENT EXTENSION,
-    SANCTION LIMITATION AND EXCLUSION CLAUSE, PREMIUM PAYMENT CLAUSE, LENDER / LOSS PAYEE
-
 SPECIAL CASES:
 - DECLARED VALUES: often contains a table (Property Damage, Time Element, Total Insured Values)
   Extract as a nested object: {"Property Damage": "EUR X", "Time Element": "EUR X", "Total Insured Values": "EUR X"}
 - CHOICE OF LAW AND JURISDICTION: may contain sub-labels (Governing Law, Courts of Jurisdiction)
   Extract as a nested object: {"Governing Law": "...", "Courts of Jurisdiction": "..."}
+- INTEREST: may contain sub-labels (Reinsurance Contract, Original Contract)
+  Extract as a nested object: {"Reinsurance Contract": "...", "Original Contract": "..."}
+- OVERALL LIMIT OF LIABILITY: may contain sub-labels (Section A, In respect of Both Sections, Interlocking clause) (recognition guide only — not a complete list)
+  Extract as a nested object: {"Section A": "...", "In respect of Both Sections": "...", "Interlocking clause": "..."}
+- CONDITIONS: may contain sub-labels (conformity clauses, eea / non-eea combined limit of liability clause) (recognition guide only — not a complete list)
+  Extract as a nested object: {"conformity clauses": "...", "non-eea combined limit of liability clause": "..."}
+  These nested objects usually appear in one page and end in next page
 - PRIMARY AND UNDERLYING EXCESS CONTRACTS: may contain sub-labels (Primary Contract No, Primary Insurers)
   Extract as nested object if present
 - PERIOD: may contain sub-labels (Effective from, Effective to) — capture as single string
-
 
 OPEN SCHEMA RULE — READ THIS BEFORE FORMATTING OUTPUT:
 The "labels" object in your output is NOT limited to any fixed set of keys.
@@ -89,6 +101,7 @@ Your output labels object may have more keys than shown in the example below.
 OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
 {
   "section": "RISK DETAILS",
+  "wording_start_page": <integer page number where wording clauses begin, or null if none found>,
   "labels": {
     "_note": "ALL labels found in this section — not limited to examples",
     "UNIQUE MARKET REFERENCE": "exact value from raw text",
@@ -99,29 +112,11 @@ OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
       "Total Insured Values": "EUR X"
     }
   },
-  "nested_sections": [
-    {
-      "name": "RISK DETAILS - WORDING",
-      "start_page": 0,
-      "end_page": 0,
-      "content": "full prose content as string",
-      "labels": {},
-      "nested_sections": []
-    },
-    {
-      "name": "DEEMED ORIGINAL WORDING",
-      "start_page": 0,
-      "end_page": 0,
-      "content": "",
-      "labels": {},
-      "nested_sections": [
-        {
-          "name": "INSURING CLAUSE",
-          "content": "full clause text"
-        }
-      ]
-    }
-  ]
+  "nested_sections": []
 }
 
-Replace start_page and end_page with actual page numbers from the document (full document page numbers starting from {start_page}).
+IMPORTANT:
+- nested_sections must always be an empty array [] in your output
+- The wording sections will be populated by a separate function using "wording_start_page"
+- Only return labels from the label-value pages — stop before the wording content
+- wording_start_page is the most critical field — identify it precisely
