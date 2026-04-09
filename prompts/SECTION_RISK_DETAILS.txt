@@ -39,7 +39,22 @@ LABEL IDENTIFICATION RULES:
 - Bold text on the LEFT side with whitespace BELOW it in the left column
 - Value sits in the RIGHT column
 - Almost always ends with ":"
-- Values can span multiple lines — capture the complete value as one string
+- Values can span multiple lines AND multiple pages — capture the COMPLETE value as one string
+
+CRITICAL — MULTI-PAGE VALUE CONTINUATION:
+A label's value does NOT end at a page break. You MUST continue reading the right-column text
+on the next page(s) until you see the NEXT bold label appear in the LEFT column.
+
+How to detect a value continues onto the next page:
+  1. Look at the NEXT page's LEFT column (x ≈ 77).
+  2. If there is NO new bold label text in the left column on that page — then all the
+     right-column text on that page is still part of the PREVIOUS label's value.
+  3. Keep accumulating text until you find a page where a new bold label starts on the left.
+
+Common pattern: The last label on a page often has continuation text spanning 1-2 more pages.
+For example, "(RE)INSURER CONTRACT DOCUMENTATION:" value often continues with paragraphs about
+Evidence of Cover, policy issuance, and contract change provisions on the NEXT page(s) before
+"Language of contract:" begins.
 
 LABEL EXTRACTION — OPEN SCHEMA (CRITICAL):
 Extract EVERY label you find in the raw text and page images.
@@ -98,6 +113,55 @@ Include EVERY label you find across all pages, whether or not it appears in the 
 Do not omit any label. Do not skip unfamiliar label names.
 Your output labels object may have more keys than shown in the example below.
 
+TABLE EXTRACTION RULE:
+Some PDFs contain tables within the Risk Details section.
+Tables typically appear BETWEEN the label-value pages and the wording pages.
+Common examples: Tax Schedules, Premium Allocation tables, IPT tables, Fee schedules.
+
+How to detect tables:
+- Pages with a grid/table structure (rows and columns with borders or clear alignment)
+- Often have a title or heading above the table (e.g., "TMF IPT Tax Schedule")
+- May span multiple pages
+- NOT the same as label-value pairs — tables have repeating column headers and data rows
+
+If you find one or more tables, extract each table as a structured object:
+1. "title" — the table heading/caption (e.g., "TMF IPT Tax Schedule")
+2. "page_range" — [first_page, last_page] the table spans (1-indexed page numbers)
+3. "metadata" — any key-value metadata shown above or below the table grid
+   (e.g., ID, Client Name, Policy Number, Effective Date, Premium amount)
+   Extract as a flat dictionary of string key-value pairs.
+4. "columns" — ordered list of column header names exactly as they appear
+5. "rows" — array of dictionaries, one per data row, using column headers as keys
+   Preserve exact values (numbers, percentages, currencies) as strings.
+   If a cell is empty, use null.
+6. "totals" — if the table has a totals/summary row, extract it as a separate dictionary
+   using the same column header keys. If no totals row, use null.
+
+CRITICAL TABLE COLUMN ALIGNMENT:
+- Map each cell value to the column header that is DIRECTLY ABOVE it in the same vertical position.
+- Do NOT shift values left to fill empty cells. If a cell under a column is blank/empty, use null.
+- Tax tables often have GROUPED ROWS: a province/region header row followed by tax-type sub-rows.
+  Province header rows typically have: Province name, (null Subclass), Registered (Yes/No),
+  Total Allocation (may show ########), Total Allocation %, Premium amount, then paid-by columns.
+  Tax sub-rows under each province have: Tax type name, Subclass description, then tax amounts.
+  Do NOT collapse province rows and sub-rows — extract each visible row separately.
+- The "Registered" column contains "Yes" or "No" — do NOT place this value in the "Subclass" column.
+- Columns with "########" or "##" indicate masked values — preserve them as "##########".
+- The page_range should only cover pages that contain the actual table grid, not surrounding label-value pages.
+- The Totals row follows the SAME column alignment as province header rows. Do NOT shift totals values.
+  Verify: if a column has a percentage header (like "Total Allocation Percentage"), its totals cell must
+  also contain a percentage (e.g., "100.0000%"), not a monetary amount. Monetary totals (e.g., "337,500.00")
+  belong in monetary columns (like "Premium").
+- For tax sub-rows: "Tax Base" contains the monetary amount the tax is calculated on, and "Tax Rate"
+  contains the percentage (e.g., "4.0000%"). Do NOT place percentages in "Tax Base" or amounts in "Tax Rate".
+
+IMPORTANT for tables:
+- Read from the PAGE IMAGES, not just raw text — tables are visually structured
+- Preserve all numeric precision (do not round or modify amounts)
+- If the table spans multiple pages, combine ALL rows into one "rows" array
+- If multiple separate tables exist, return each as a separate object in the "tables" array
+- If NO tables are found, return "tables": []
+
 OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
 {
   "section": "RISK DETAILS",
@@ -112,11 +176,26 @@ OUTPUT FORMAT — return ONLY valid JSON, no markdown, no explanation:
       "Total Insured Values": "EUR X"
     }
   },
-  "nested_sections": []
+  "nested_sections": [],
+  "tables": [
+    {
+      "title": "Table Name / Heading",
+      "page_range": [8, 12],
+      "metadata": {
+        "Key": "Value"
+      },
+      "columns": ["Column A", "Column B", "Column C"],
+      "rows": [
+        {"Column A": "val1", "Column B": "val2", "Column C": "val3"}
+      ],
+      "totals": {"Column A": "Total", "Column B": "100%", "Column C": "1,000.00"}
+    }
+  ]
 }
 
 IMPORTANT:
 - nested_sections must always be an empty array [] in your output
+- In some documents in nested_sections you might detect "MIR" as a key but "MIR" is not a key it's just a bold character in Header which needs to be ignored
 - The wording sections will be populated by a separate function using "wording_start_page"
 - Only return labels from the label-value pages — stop before the wording content
 - wording_start_page is the most critical field — identify it precisely

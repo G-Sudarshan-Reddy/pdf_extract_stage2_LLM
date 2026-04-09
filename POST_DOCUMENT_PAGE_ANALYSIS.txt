@@ -1,0 +1,265 @@
+POST DOCUMENT SECTION — PAGE STRUCTURE ANALYSIS
+PDF: HISCOX-#77288543-v1-SOUND_TRANSIT_Part1.pdf
+POST DOCUMENT pages: 22–51
+===========================================================
+
+===========================================================
+PAGES 22–30: SHORT CLAUSE DOCUMENTS
+===========================================================
+
+These pages contain individual clause documents, each with:
+  - A CLAUSE TITLE (bold, centred header) → this is the LABEL NAME
+  - Clause prose text → this is the LABEL VALUE
+  - A reference DATE and/or CLAUSE CODE at the bottom of the page
+    (e.g. "30/09/08", "LSW3001 (amended)") → these are metadata
+    for the clause above them, NOT separate labels
+
+CORRECT EXTRACTION APPROACH for pages 22–30:
+  Each clause title maps to one label. The reference date + code at the
+  bottom should be appended to the clause's value text (or ignored), NOT
+  extracted as standalone label keys.
+
+LABELS (pages 22–30):
+-----------------------------------------------------------
+Page 22–24  | GUA TERRORISM RISKS SCHEDULE – NOVEMBER 2006
+              Reference code: LMP101 (TRS NOV 06)
+              [Full text of Parts 1, 2, 3 of the schedule — ~3 pages]
+
+Page 25     | PREMIUM PAYMENT CLAUSE
+              Reference: 30/09/08 LSW3001 (amended)
+              [Full clause text — do NOT create "30/09/08" or "LSW3001
+               (amended)" as separate labels; append to clause value]
+
+Page 26     | SANCTION LIMITATION AND EXCLUSION CLAUSE
+              Reference: 15/09/10 LMA3100
+              [Full clause text — do NOT extract "15/09/10" or "LMA3100"
+               as separate labels; append to clause value]
+
+Page 27     | SERVICE OF SUIT CLAUSE (U.S.A.)
+              Reference: 24/4/86 NMA1998
+              [Full clause text — do NOT extract "24/4/86" or "NMA1998"
+               as separate labels; append to clause value]
+
+Page 28     | Interlocking Clause in respect of Crisis Management expenses only
+              [Full clause text — no trailing date/code]
+
+Page 29     | COMPLAINTS PROCEDURE NOTICE (COMMERCIAL)
+              [Full clause text — no trailing date/code]
+
+Page 30     | CLAIMS NOTICE
+              [Full clause text — no trailing date/code]
+
+LABELS TO IGNORE / NOT EXTRACT (pages 22–30):
+  - "30/09/08"              (date reference at bottom of Premium Payment Clause)
+  - "LSW3001 (amended)"     (clause code at bottom of Premium Payment Clause)
+  - "15/09/10"              (date reference at bottom of Sanction Clause)
+  - "LMA3100"               (clause code at bottom of Sanction Clause)
+  - "24/4/86"               (date reference at bottom of Service of Suit Clause)
+  - "NMA1998"               (clause code at bottom of Service of Suit Clause)
+  - "LMP101 (TRS NOV 06)"   (code at bottom of GUA Schedule — embed in value)
+  - Any date-only strings (dd/mm/yy or dd/m/yy format)
+
+===========================================================
+PAGES 31–51: COMBINED MALICIOUS ATTACK INSURANCE POLICY WORDING
+===========================================================
+
+This is a single multi-page insurance policy wording document.
+It must be placed in nested_sections (NOT in labels), with:
+  name: "Combined malicious attack insurance Policy wording"
+  start_page: 31
+  end_page: 51
+
+The document has the following top-level structure:
+
+-----------------------------------------------------------
+PAGE 31 — COVER PAGE
+-----------------------------------------------------------
+Document title:   "Combined malicious attack insurance Policy wording"
+Reference code:   WD-LM-SYN-MACOMB(1) 02/23
+Sub-headers (prose sections, not labels):
+  - "Our promise to you"
+  - "What this policy covers"
+
+-----------------------------------------------------------
+PAGE 32 — BLANK / REPEATED HEADER ONLY
+-----------------------------------------------------------
+(No substantive content — only repeated page header)
+
+-----------------------------------------------------------
+PAGES 33–35 — SECTION 1: YOUR OWN LOSSES
+-----------------------------------------------------------
+Page header: "Combined malicious attack insurance Policy wording – section 1"
+Section header: "Section 1 – your own losses"
+
+Sub-headers (bold, left-aligned — prose under each):
+  - "What is covered under section 1"
+    > Sub-sub: "Malicious attack at any insured location"
+    > Sub-sub: "Malicious attack at any location not owned or operated by you"
+    > Sub-sub: "Civil or military authority"
+    > Sub-sub: "Business personal property"
+    > Sub-sub: "Extra expense"
+    > Sub-sub: "Other costs"
+  - "Special conditions applying to section 1"
+    > Sub-sub: "Difference in conditions"
+    > Sub-sub: "Notice to civil or military authority"
+    > Sub-sub: "Resumption of operations"
+
+NOTE: None of the sub-headers have key-value label pairs. All content is prose.
+
+-----------------------------------------------------------
+PAGES 36–38 — SECTION 2: YOUR LIABILITY TO OTHERS
+-----------------------------------------------------------
+Page header: "Combined malicious attack insurance Policy wording – section 2"
+Section header: "Section 2 – your liability to others"
+
+Sub-headers:
+  - "Important notice"
+  - "Section 2A – third-party liability"
+    > Sub-sub: "What is covered under section 2A"
+      >> "Claims against you"
+      >> "Defence and settlement"
+    > Sub-sub: "How much we will pay under section 2A"
+    > Sub-sub: "Special conditions applying to section 2A"
+      >> "Other insurance"
+      >> "Joint ventures"
+  - "Section 2B – employers' liability"
+    > Sub-sub: "How much we will pay under section 2B"
+    > Sub-sub: "Special conditions applying to section 2B"
+      >> "Control of defence"
+      >> "Workers compensation and similar laws"
+
+NOTE: All content is prose. No label-value pairs.
+
+-----------------------------------------------------------
+PAGES 39–41 — SECTION 3: CRISIS MANAGEMENT EXPENSES AND ADDITIONAL COVERS
+-----------------------------------------------------------
+Page header: "Combined malicious attack insurance Policy wording – section 3"
+Section header: "Section 3 – crisis management expenses and additional covers"
+
+Sub-headers:
+  - "What is covered under section 3"
+    > "Crisis management expenses"
+    > "Additional covers"
+      >> "Bodily injury"
+      >> "Funeral costs"
+      >> "Medical expenses"
+      >> "Recruitment costs"
+      >> "Relocation and emergency travel expenses"
+  - "Special conditions applying to section 3"
+    > "Primary insurance"
+
+LIMITS (on page 41) — amounts listed inline in prose (not label-value format):
+  USD 50,000 any one insured person / USD 250,000 any one claim — bodily injury
+  USD 50,000 any one child / USD 250,000 any one claim — emergency childcare
+  USD 250,000 — funeral costs
+  USD 250,000 — medical expenses
+  USD 250,000 — recruitment costs
+  USD 250,000 — relocation and emergency travel expenses
+  USD 250,000 — retraining costs
+  USD 1,750,000 total maximum for all additional covers
+
+-----------------------------------------------------------
+PAGES 42–43 — EXCLUSIONS
+-----------------------------------------------------------
+Page header: "Combined malicious attack insurance Exclusions, General conditions and General definitions"
+
+Sub-headers:
+  - "Exclusions"
+    > "General exclusions" (numbered list 1–13)
+    > "Additional exclusions applying to the whole of section 2" (numbered 14–18+)
+
+NOTE: All content is numbered prose. No label-value pairs.
+
+-----------------------------------------------------------
+PAGES 44–48 — CLAIMS CONDITIONS & GENERAL CONDITIONS
+-----------------------------------------------------------
+Sub-headers:
+  - "Claims conditions"
+    > "Your obligations" (numbered 1–4)
+  - "General conditions" (numbered 1–21):
+    1. Application of sub-limits
+    2. Arbitration
+    3. Abandonment
+    4. Assignment
+    5. Cancellation
+    6. Change of circumstances
+    7. Conflict in laws
+    8. Currency
+    9. Entire agreement
+    10. Fraud
+    11. Governing law
+    12. Inspection of records
+    13. Named insured
+    14. No benefit to bailee
+    15. Non-disclosure, misrepresentation and false claims
+    16. Other insurance
+    17. Premium
+    18. Service of suit (U.S.A.)
+    19. Severability of interests
+    20. Several shares
+    21. Third parties
+
+NOTE: All content is numbered/titled prose. No label-value pairs.
+
+-----------------------------------------------------------
+PAGES 48–51 — GENERAL DEFINITIONS
+-----------------------------------------------------------
+Sub-header: "General definitions"
+
+Each definition is: BOLD TERM → prose definition (NOT a label-value pair in the
+traditional MRC slip sense; these are dictionary-style entries within the wording)
+
+Definition terms found:
+  - Actual cash value
+  - Bodily injury
+  - Business interruption costs
+  - Business personal property
+  - Continuing loss
+  - Crisis management expenses
+  - Income
+  - Insured person
+  - Insured property
+  - Joint venture
+  - Loss of attraction
+  - Loss of limb
+  - Loss of sight
+  - Named location (not shown in extracted text but likely present)
+  - Period of insurance
+  - Period of restoration
+  - Physical loss
+  - Property damage
+  - Road rage
+  - Sum insured
+  - Waiting period
+  - We/us/our
+  - Weapon
+  - You/your
+
+===========================================================
+SUMMARY: WHAT SHOULD GO WHERE IN JSON OUTPUT
+===========================================================
+
+labels (in content object):
+  - GUA TERRORISM RISKS SCHEDULE – NOVEMBER 2006  → [full schedule text, pages 22-24]
+  - PREMIUM PAYMENT CLAUSE                        → [full clause text + "30/09/08 LSW3001 (amended)" appended, page 25]
+  - SANCTION LIMITATION AND EXCLUSION CLAUSE      → [full clause text + "15/09/10 LMA3100" appended, page 26]
+  - SERVICE OF SUIT CLAUSE (U.S.A.)               → [full clause text + "24/4/86 NMA1998" appended, page 27]
+  - Interlocking Clause in respect of Crisis Management expenses only → [full text, page 28]
+  - COMPLAINTS PROCEDURE NOTICE (COMMERCIAL)      → [full text, page 29]
+  - CLAIMS NOTICE                                 → [full text, page 30]
+
+nested_sections:
+  - name: "Combined malicious attack insurance Policy wording"
+    start_page: 31
+    end_page: 51
+    content: [full verbatim text of all sections, pages 31-51]
+    (the _enrich_long_nested_sections() function will fill this via pdfplumber
+     if the model runs out of completion tokens)
+
+DO NOT extract as labels:
+  - Dates: "30/09/08", "15/09/10", "24/4/86"
+  - Clause codes: "LSW3001 (amended)", "LMA3100", "NMA1998", "LMP101 (TRS NOV 06)"
+  - Page references: "Page 1 of 3", "Page 2 of 6" etc.
+  - Repeated page headers: "AJG", "1262", "UNIQUE MARKET REFERENCE: B1262FC0300823"
+  - Any standalone date or code that appears at the bottom of a clause page
+===========================================================

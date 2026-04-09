@@ -197,6 +197,29 @@ def _build_markdown_document(
         start_p = max(1, start_page) + 1  # Start from the page after label-value pairs end
         end_p = min(end_page, total_pages)
 
+        # Pre-pass: detect page-level repeated text (reference markers like "MIR",
+        # "1723", "CTB") that appear on many pages and must be excluded so they
+        # don't get treated as section headers or merged into real header names.
+        _line_page_counts: dict[str, set[int]] = defaultdict(set)
+        for p in range(start_p, end_p + 1):
+            page = pdf.pages[p - 1]
+            page_text = _extract_page_text(page, header_height, footer_height)
+            for line in page_text.splitlines():
+                clean = line.strip()
+                if clean:
+                    _line_page_counts[clean].add(p)
+        _page_count = end_p - start_p + 1
+        _repeat_threshold = max(3, int(_page_count * 0.25))
+        _page_markers: set[str] = {
+            text for text, pages in _line_page_counts.items()
+            if len(pages) >= _repeat_threshold
+        }
+        if _page_markers:
+            logger.info(
+                "  Excluding %d page-level markers: %s",
+                len(_page_markers), sorted(_page_markers),
+            )
+
         for p in range(start_p, end_p + 1):
             page = pdf.pages[p - 1]
             page_text = _extract_page_text(page, header_height, footer_height)
@@ -204,7 +227,7 @@ def _build_markdown_document(
             raw_lines = [
                 line.strip()
                 for line in page_text.splitlines()
-                if line.strip()
+                if line.strip() and line.strip() not in _page_markers
             ]
             page_lines = []
 

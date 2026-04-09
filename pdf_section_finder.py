@@ -169,19 +169,26 @@ def _span_text(span: dict) -> str:
     return "".join(char.get("c", "") for char in chars)
 
 
-def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
+def get_bold_lines_per_page(
+    doc: fitz.Document,
+) -> tuple[dict[int, list[BoldLine]], dict[int, list[BoldLine]]]:
     """
-    For every page, return a list of bold text strings that appear
-    as standalone lines (no other text on the same y-coordinate range).
+    For every page, return two dicts:
+      1. isolated_bold — bold lines with no other text on the same y-row
+         (the candidates for section headers)
+      2. all_bold — every bold line regardless of horizontal isolation
+         (used to detect multi-line label continuations)
 
     Returns:
-        Dict mapping page_number (1-indexed) -> list of prominent bold line objects
+        (isolated_bold, all_bold) — both map page_number (1-indexed) -> list[BoldLine]
     """
-    result: dict[int, list[BoldLine]] = {}
+    isolated: dict[int, list[BoldLine]] = {}
+    all_bold: dict[int, list[BoldLine]] = {}
 
     for page_num, page in enumerate(doc, start=1):
         page_lines: list[PageLine] = []
-        bold_lines: list[BoldLine] = []
+        isolated_lines: list[BoldLine] = []
+        all_bold_lines: list[BoldLine] = []
 
         # Get all text blocks with detailed span info
         blocks = page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
@@ -197,7 +204,7 @@ def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
 
                 # Collect all text on this line and check if ALL spans are bold
                 line_text_parts: list[str] = []
-                all_bold = True
+                all_spans_bold = True
                 line_font_sizes: list[float] = []
 
                 for span in spans:
@@ -207,7 +214,7 @@ def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
                     line_text_parts.append(span_text)
                     line_font_sizes.append(round(span.get("size", 0), 2))
                     if not _is_bold(span.get("font", ""), span.get("flags", 0)):
-                        all_bold = False
+                        all_spans_bold = False
 
                 if not line_text_parts:
                     continue
@@ -228,28 +235,31 @@ def get_bold_lines_per_page(doc: fitz.Document) -> dict[int, list[BoldLine]]:
                     x1=x1,
                     y0=y0,
                     y1=y1,
-                    is_all_bold=all_bold,
+                    is_all_bold=all_spans_bold,
                     font_size=max(line_font_sizes),
                 ))
 
         for page_line in page_lines:
             if not page_line.is_all_bold:
                 continue
-            if not _is_horizontally_isolated_line(page_line, page_lines):
-                continue
 
-            bold_lines.append(BoldLine(
+            bl = BoldLine(
                 text=page_line.text,
                 font_size=page_line.font_size,
                 x0=page_line.x0,
                 x1=page_line.x1,
                 y0=page_line.y0,
                 y1=page_line.y1,
-            ))
+            )
+            all_bold_lines.append(bl)
 
-        result[page_num] = bold_lines
+            if _is_horizontally_isolated_line(page_line, page_lines):
+                isolated_lines.append(bl)
 
-    return result
+        isolated[page_num] = isolated_lines
+        all_bold[page_num] = all_bold_lines
+
+    return isolated, all_bold
 
 
 def _is_bold(font_name: str, font_flags: int) -> bool:
@@ -303,6 +313,38 @@ def _is_horizontally_isolated_line(target: PageLine, page_lines: list[PageLine])
     return True
 
 
+def _is_multiline_label_continuation(
+    target: BoldLine,
+    all_bold_lines: list[BoldLine],
+    y_gap_threshold: float = 20.0,
+    x_tolerance: float = 5.0,
+) -> bool:
+    """
+    Reject a bold line as a section header if it's the tail end of a multi-line
+    label.  E.g. "RECORDING," / "TRANSMITTING" / "AND STORING" / "INFORMATION"
+    all sit at the same x0 within ~12pt vertical spacing.
+
+    Returns True if there is at least one bold line immediately ABOVE `target`
+    at a similar x-position, indicating `target` is a continuation — not a
+    standalone section header.
+    """
+    for other in all_bold_lines:
+        if other is target:
+            continue
+        # Must be above target (lower y0 = higher on page)
+        if other.y0 >= target.y0:
+            continue
+        # Must be close vertically (immediately above)
+        if target.y0 - other.y1 > y_gap_threshold:
+            continue
+        # Must be at a similar x-position (same column)
+        if abs(other.x0 - target.x0) > x_tolerance:
+            continue
+        # Found a bold line right above at the same x → multi-line label
+        return True
+    return False
+
+
 def _normalise_for_match(text: str) -> str:
     """
     Normalise text for pattern matching:
@@ -332,6 +374,7 @@ def _matches_any_pattern(text: str, patterns: list[str]) -> bool:
 def find_section_pages(
     bold_lines_per_page: dict[int, list[BoldLine]],
     total_pages: int,
+    all_bold_per_page: dict[int, list[BoldLine]] | None = None,
 ) -> dict[str, Optional[int]]:
     """
     Find the start page of each top-tier section.
@@ -346,63 +389,78 @@ def find_section_pages(
     Returns:
         Dict mapping canonical_name -> start_page (1-indexed) or None
     """
+    if all_bold_per_page is None:
+        all_bold_per_page = bold_lines_per_page
+
     found: dict[str, Optional[int]] = {name: None for name, _ in SECTION_PATTERNS}
 
-    for page_num in range(1, total_pages + 1):
-        bold_lines = bold_lines_per_page.get(page_num, [])
-        page_max_font_size = max((line.font_size for line in bold_lines), default=0.0)
-        candidate_lines = [
-            line for line in bold_lines
-            if line.font_size >= 9.0 and line.font_size >= page_max_font_size - 0.1
-        ]
-        candidate_lines_lower = [_normalise_for_match(line.text) for line in candidate_lines]
+    # Two-pass approach: strict threshold first, relaxed fallback for misses
+    for font_tolerance in (0.1, 2.0):
+        for page_num in range(1, total_pages + 1):
+            bold_lines = bold_lines_per_page.get(page_num, [])
+            all_bold_on_page = all_bold_per_page.get(page_num, [])
+            page_max_font_size = max((line.font_size for line in bold_lines), default=0.0)
+            candidate_lines = [
+                line for line in bold_lines
+                if line.font_size >= 9.0 and line.font_size >= page_max_font_size - font_tolerance
+            ]
+            candidate_lines_lower = [_normalise_for_match(line.text) for line in candidate_lines]
 
-        for canonical_name, patterns in SECTION_PATTERNS:
-            if found[canonical_name] is not None:
-                continue  # already found, skip
+            for canonical_name, patterns in SECTION_PATTERNS:
+                if found[canonical_name] is not None:
+                    continue  # already found, skip
 
-            for line in candidate_lines:
-                if not _matches_any_pattern(line.text, patterns):
-                    continue
+                for line in candidate_lines:
+                    if not _matches_any_pattern(line.text, patterns):
+                        continue
 
-                # Special disambiguation for SECURITY DETAILS
-                if canonical_name == "SECURITY DETAILS":
-                    has_signed_underwriters = any(
-                        SECURITY_DETAILS_DISQUALIFIER in line
-                        for line in candidate_lines_lower
-                    )
-                    if has_signed_underwriters:
+                    # Reject if this bold line is the tail of a multi-line label
+                    # e.g. "RECORDING, / TRANSMITTING / AND STORING / INFORMATION"
+                    if _is_multiline_label_continuation(line, all_bold_on_page):
                         logger.info(
-                            "Page %d: Skipping SECURITY DETAILS — "
-                            "SIGNED UNDERWRITERS also bold on same page.",
-                            page_num,
-                        )
-                        break  # skip this page for SECURITY DETAILS
-
-                # Special handling for SUBSCRIPTION AGREEMENT prefix
-                # If we matched "contract administration..." treat this page
-                # as the subscription agreement start
-                if canonical_name == "SUBSCRIPTION AGREEMENT":
-                    normalised = _normalise_for_match(line.text)
-                    if re.match(
-                        r"^contract\s+administration\s+and\s+advisory\s+sections$",
-                        normalised,
-                        re.IGNORECASE,
-                    ):
-                        logger.info(
-                            "Page %d: SUBSCRIPTION AGREEMENT found via "
-                            "'Contract Administration' prefix: '%s'",
+                            "Page %d: Skipping '%s' — part of multi-line label",
                             page_num, line.text,
                         )
-                        found[canonical_name] = page_num
-                        break
+                        continue
 
-                logger.info(
-                    "Page %d: Found '%s' — matched text: '%s'",
-                    page_num, canonical_name, line.text,
-                )
-                found[canonical_name] = page_num
-                break  # found on this page, stop checking lines
+                    # Special disambiguation for SECURITY DETAILS
+                    if canonical_name == "SECURITY DETAILS":
+                        has_signed_underwriters = any(
+                            SECURITY_DETAILS_DISQUALIFIER in line
+                            for line in candidate_lines_lower
+                        )
+                        if has_signed_underwriters:
+                            logger.info(
+                                "Page %d: Skipping SECURITY DETAILS — "
+                                "SIGNED UNDERWRITERS also bold on same page.",
+                                page_num,
+                            )
+                            break  # skip this page for SECURITY DETAILS
+
+                    # Special handling for SUBSCRIPTION AGREEMENT prefix
+                    # If we matched "contract administration..." treat this page
+                    # as the subscription agreement start
+                    if canonical_name == "SUBSCRIPTION AGREEMENT":
+                        normalised = _normalise_for_match(line.text)
+                        if re.match(
+                            r"^contract\s+administration\s+and\s+advisory\s+sections$",
+                            normalised,
+                            re.IGNORECASE,
+                        ):
+                            logger.info(
+                                "Page %d: SUBSCRIPTION AGREEMENT found via "
+                                "'Contract Administration' prefix: '%s'",
+                                page_num, line.text,
+                            )
+                            found[canonical_name] = page_num
+                            break
+
+                    logger.info(
+                        "Page %d: Found '%s' — matched text: '%s'",
+                        page_num, canonical_name, line.text,
+                    )
+                    found[canonical_name] = page_num
+                    break  # found on this page, stop checking lines
 
     return found
 
@@ -626,10 +684,10 @@ def get_section_boundaries(pdf_path: Path) -> list[SectionBoundary]:
     total_pages = len(doc)
     logger.info("Scanning '%s' (%d pages) for section boundaries...", pdf_path.name, total_pages)
 
-    bold_lines_per_page = get_bold_lines_per_page(doc)
+    bold_lines_per_page, all_bold_per_page = get_bold_lines_per_page(doc)
     doc.close()
 
-    found = find_section_pages(bold_lines_per_page, total_pages)
+    found = find_section_pages(bold_lines_per_page, total_pages, all_bold_per_page)
     boundaries = build_section_boundaries(found, total_pages)
 
     return boundaries
