@@ -14,6 +14,7 @@ build/
 
 # Output files — exclude from source control
 output/
+output*/
 test_docs/
 
 # VS Code

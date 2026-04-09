@@ -1,5 +1,5 @@
 """
-Phase 4 — Claude AI Extraction Pipeline v4.0
+Phase 4 — Claude AI Extraction Pipeline v4.1
 ProAI PDF Extract Project
 
 Architecture:
@@ -8,6 +8,7 @@ Architecture:
   Step 3: Per section — single AI call with raw text + images as ground truth
   Step 4: Per section — validate extracted values against raw text
   Step 5: Assemble 8 section JSONs into final document JSON
+  Step 6: Post-JSON analysis — AI fixes nulls/empties and broken key-value pairs
 
 Anti-hallucination strategy:
   - Raw PDF text is injected into every prompt as ground truth
@@ -24,11 +25,14 @@ Output schema v4.0:
   }
 
 Usage:
-    python phase4_extract.py <path_to_pdf>
+    Single PDF:   python phase4_extract.py <path_to_pdf>
+    Batch mode:   python phase4_extract.py <pdf1> <pdf2> ... <pdfN>
+    Directory:    python phase4_extract.py <directory_of_pdfs>
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -36,13 +40,15 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
+import aiohttp
 import fitz  # pymupdf
 import pdfplumber
-import requests
 from collections import defaultdict
 from dotenv import load_dotenv
 
@@ -81,11 +87,43 @@ OUTPUT_DIR: Path = Path("output")
 SCRIPT_DIR: Path = Path(__file__).parent
 PROMPTS_DIR: Path = SCRIPT_DIR / "prompts"
 
-token_tracker: dict[str, int] = {
-    "prompt_tokens": 0,
-    "completion_tokens": 0,
-    "total_tokens": 0,
-}
+# Concurrency controls
+MAX_CONCURRENT_PDFS: int = int(os.getenv("MAX_CONCURRENT_PDFS", "10"))
+MAX_CONCURRENT_API_CALLS: int = int(os.getenv("MAX_CONCURRENT_API_CALLS", "20"))
+MAX_MISSING_SECTIONS: int = int(os.getenv("MAX_MISSING_SECTIONS", "4"))
+# Semaphore is created at runtime in async context
+_api_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_api_semaphore() -> asyncio.Semaphore:
+    """Lazy-init semaphore (must be created inside a running event loop)."""
+    global _api_semaphore
+    if _api_semaphore is None:
+        _api_semaphore = asyncio.Semaphore(MAX_CONCURRENT_API_CALLS)
+    return _api_semaphore
+
+
+class TokenTracker:
+    """Thread/task-safe per-PDF token usage tracker."""
+
+    def __init__(self) -> None:
+        self.prompt_tokens: int = 0
+        self.completion_tokens: int = 0
+        self.total_tokens: int = 0
+        self._lock = asyncio.Lock()
+
+    async def add(self, usage: dict[str, int]) -> None:
+        async with self._lock:
+            self.prompt_tokens += usage.get("prompt_tokens", 0)
+            self.completion_tokens += usage.get("completion_tokens", 0)
+            self.total_tokens += usage.get("total_tokens", 0)
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+        }
 
 # ---------------------------------------------------------------------------
 # Section → prompt file mapping
@@ -207,13 +245,14 @@ def _build_message_content(prompt: str, page_images_b64: list[str]) -> list[dict
     return content
 
 
-def call_ai_api(
+async def call_ai_api(
     prompt: str,
     page_images_b64: list[str],
     max_tokens: int,
     call_label: str,
+    tracker: TokenTracker | None = None,
 ) -> tuple[str, dict]:
-    """Call Azure AI Foundry. Returns (raw_response, usage_dict)."""
+    """Call Azure AI Foundry (async). Returns (raw_response, usage_dict)."""
     if not AZURE_AI_ENDPOINT or not AZURE_AI_MODEL_NAME:
         raise RuntimeError("AZURE_AI_ENDPOINT and AZURE_AI_MODEL_NAME must be set in .env")
 
@@ -244,13 +283,7 @@ def call_ai_api(
         "temperature": TEMPERATURE,
     }
 
-    def _err(r: requests.Response) -> str:
-        try:
-            e = r.json().get("error", {})
-            return " | ".join(p for p in [e.get("code", ""), e.get("message", "")] if p) or r.text[:400]
-        except Exception:
-            return r.text[:400]
-
+    semaphore = _get_api_semaphore()
     last_error: Exception | None = None
 
     for attempt in range(1, API_RETRY_COUNT + 1):
@@ -259,38 +292,51 @@ def call_ai_api(
                 "%s — attempt %d/%d | pages: %d | max_tokens: %d",
                 call_label, attempt, API_RETRY_COUNT, len(page_images_b64), max_tokens,
             )
-            response = requests.post(url, headers=headers, json=payload, timeout=180)
+            async with semaphore:
+                timeout = aiohttp.ClientTimeout(total=180)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(url, headers=headers, json=payload) as response:
+                        body = await response.json()
 
-            if response.status_code == 400:
-                detail = _err(response)
-                if response.json().get("error", {}).get("code", "") == "content_filter":
-                    raise RuntimeError(f"content_filter: {detail}")
-                logger.warning("%s — HTTP 400: %s", call_label, detail)
-                last_error = RuntimeError(f"HTTP 400: {detail}")
-            else:
-                response.raise_for_status()
-                data = response.json()
-                raw = (
-                    data.get("choices", [{}])[0]
-                    .get("message", {})
-                    .get("content", "")
-                    .strip()
-                )
-                if not raw:
-                    raise ValueError("Model returned empty response.")
+                        if response.status == 400:
+                            err = body.get("error", {})
+                            detail = " | ".join(
+                                p for p in [err.get("code", ""), err.get("message", "")] if p
+                            ) or str(body)[:400]
+                            if err.get("code") == "content_filter":
+                                raise RuntimeError(f"content_filter: {detail}")
+                            logger.warning("%s — HTTP 400: %s", call_label, detail)
+                            last_error = RuntimeError(f"HTTP 400: {detail}")
+                            continue
 
-                usage = data.get("usage", {})
-                usage_dict = {
-                    "prompt_tokens": usage.get("prompt_tokens", 0),
-                    "completion_tokens": usage.get("completion_tokens", 0),
-                    "total_tokens": usage.get("total_tokens", 0),
-                }
-                token_tracker["prompt_tokens"] += usage_dict["prompt_tokens"]
-                token_tracker["completion_tokens"] += usage_dict["completion_tokens"]
-                token_tracker["total_tokens"] += usage_dict["total_tokens"]
+                        if response.status >= 400:
+                            raise aiohttp.ClientResponseError(
+                                response.request_info,
+                                response.history,
+                                status=response.status,
+                                message=str(body)[:400],
+                            )
 
-                logger.info("%s — success on attempt %d.", call_label, attempt)
-                return raw, usage_dict
+                        raw = (
+                            body.get("choices", [{}])[0]
+                            .get("message", {})
+                            .get("content", "")
+                            .strip()
+                        )
+                        if not raw:
+                            raise ValueError("Model returned empty response.")
+
+                        usage = body.get("usage", {})
+                        usage_dict = {
+                            "prompt_tokens": usage.get("prompt_tokens", 0),
+                            "completion_tokens": usage.get("completion_tokens", 0),
+                            "total_tokens": usage.get("total_tokens", 0),
+                        }
+                        if tracker:
+                            await tracker.add(usage_dict)
+
+                        logger.info("%s — success on attempt %d.", call_label, attempt)
+                        return raw, usage_dict
 
         except RuntimeError:
             raise
@@ -300,7 +346,7 @@ def call_ai_api(
 
         if attempt < API_RETRY_COUNT:
             logger.info("Retrying in %d seconds...", API_RETRY_DELAY_SECONDS)
-            time.sleep(API_RETRY_DELAY_SECONDS)
+            await asyncio.sleep(API_RETRY_DELAY_SECONDS)
 
     raise RuntimeError(
         f"{call_label} failed after {API_RETRY_COUNT} attempts. Last error: {last_error}"
@@ -319,11 +365,32 @@ def _clean_json(raw: str) -> str:
         raw = "\n".join(lines).strip()
     return raw
 
+
+def _repair_common_json_issues(text: str) -> str:
+    """Repair common LLM JSON formatting mistakes while preserving content."""
+    repaired = text
+
+    # Remove trailing commas before object/array close.
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+
+    # Fix line-continuation style backslash+newline into escaped newline.
+    repaired = re.sub(r"\\\r?\n", r"\\n", repaired)
+
+    return repaired
+
 def parse_json_response(raw: str, call_label: str) -> dict:
     cleaned = _clean_json(raw)
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError as exc:
+        repaired = _repair_common_json_issues(cleaned)
+        if repaired != cleaned:
+            try:
+                logger.warning("%s — invalid JSON; repaired common formatting issues.", call_label)
+                return json.loads(repaired)
+            except json.JSONDecodeError:
+                pass
+
         raise ValueError(
             f"{call_label} — invalid JSON. Error: {exc}. Response (first 500): {raw[:500]}"
         ) from exc
@@ -1286,13 +1353,14 @@ def _alignment_score(vals: list, columns: list[str]) -> int:
 # ---------------------------------------------------------------------------
 # Section extraction — single AI call per section
 # ---------------------------------------------------------------------------
-def extract_section(
+async def extract_section(
     pdf_path: Path,
     boundary: SectionBoundary,
     pages_b64: list[str],
+    tracker: TokenTracker | None = None,
 ) -> dict[str, Any]:
     """
-    Extract content from a single section using one AI API call.
+    Extract content from a single section using one AI API call (async).
     Injects raw text as ground truth into the prompt.
 
     Returns:
@@ -1305,6 +1373,7 @@ def extract_section(
 
     call_label = f"Section-[{section_name}]-pp{start_page}-{end_page}"
     logger.info("  Extracting '%s' (pages %d–%d)", section_name, start_page, end_page)
+    section_start_time = time.perf_counter()
 
     # Step A — Extract raw text (zero cost, ground truth)
     raw_text = extract_raw_text_for_pages(pdf_path, start_page, end_page)
@@ -1354,11 +1423,12 @@ def extract_section(
 
             # Batch 1
             label1 = f"{call_label}-batch1-pp{start_page}-{batch1_end_page}"
-            raw1, usage1 = call_ai_api(
+            raw1, usage1 = await call_ai_api(
                 prompt=prompt,
                 page_images_b64=batch1_images,
                 max_tokens=SECTION_MAX_TOKENS,
                 call_label=label1,
+                tracker=tracker,
             )
             logger.info(
                 "  [%s] batch 1 tokens — prompt: %d, completion: %d",
@@ -1386,11 +1456,12 @@ def extract_section(
             else:
                 # Batch 2 — needed because labels may extend past batch 1
                 label2 = f"{call_label}-batch2-pp{batch2_start_page}-{end_page}"
-                raw2, usage2 = call_ai_api(
+                raw2, usage2 = await call_ai_api(
                     prompt=prompt,
                     page_images_b64=batch2_images,
                     max_tokens=SECTION_MAX_TOKENS,
                     call_label=label2,
+                    tracker=tracker,
                 )
                 logger.info(
                     "  [%s] batch 2 tokens — prompt: %d, completion: %d",
@@ -1438,11 +1509,12 @@ def extract_section(
                     len(set(labels1) & set(labels2)), len(merged_nested),
                 )
         else:
-            raw_response, usage = call_ai_api(
+            raw_response, usage = await call_ai_api(
                 prompt=prompt,
                 page_images_b64=page_images,
                 max_tokens=SECTION_MAX_TOKENS,
                 call_label=call_label,
+                tracker=tracker,
             )
             logger.info(
                 "  [%s] tokens — prompt: %d, completion: %d",
@@ -1525,22 +1597,8 @@ def extract_section(
         parent_start_page=start_page, parent_end_page=end_page,
     )
 
-    # --- CUSTOM: Always include output_from_riskdetails_examination_function in RISK DETAILS section ---
-    extra_fields = {}
-    if section_name == "RISK DETAILS":
-        try:
-            # Import here to avoid circular import issues if any
-            from output_from_riskdetails_examination_function import extract_wording_sections as examine_risk_details
-            extra_fields["output_from_riskdetails_examination_function"] = examine_risk_details(
-                pdf_path,
-                start_page,
-                end_page,
-                header_height=40,
-                footer_height=80,
-            )
-        except Exception as exc:
-            logger.error("  [RISK DETAILS] output_from_riskdetails_examination_function failed: %s", exc)
-            extra_fields["output_from_riskdetails_examination_function"] = {"error": str(exc)}
+    section_elapsed = time.perf_counter() - section_start_time
+    logger.info("  [%s] — completed in %.1fs", section_name, section_elapsed)
 
     return {
         "section_name": section_name,
@@ -1552,7 +1610,6 @@ def extract_section(
         "validation_flags": validation_flags,
         "underwriters": parsed.get("underwriters", []),
         "tables": tables,
-        **extra_fields,
     }
 
 
@@ -1695,6 +1752,584 @@ def assemble_final_json(
     }
 
 
+# ---------------------------------------------------------------------------
+# Step 6 — Post-JSON Analysis (per-section, parallel)
+# ---------------------------------------------------------------------------
+def _has_consecutive_empty_keys(d: dict) -> bool:
+    """Detect potential split-key pattern: two or more consecutive null/empty values."""
+    if not isinstance(d, dict):
+        return False
+    prev_empty = False
+    for v in d.values():
+        is_empty = v is None or v == "" or v == {}
+        if is_empty and prev_empty:
+            return True
+        prev_empty = is_empty
+    return False
+
+
+def _section_needs_post_analysis(section: dict) -> bool:
+    """Check if a section has nulls, empties, or potential split keys worth fixing."""
+    if section.get("status") == "not_found":
+        return False
+    content = section.get("content", {})
+    if not content:
+        return False
+    # Check for nulls, empty strings, or empty dicts in content values
+    for v in content.values():
+        if v is None or v == "" or v == {}:
+            return True
+    # Check nested_sections content too
+    for ns in section.get("nested_sections", []):
+        ns_content = ns.get("content")
+        if isinstance(ns_content, dict):
+            for v in ns_content.values():
+                if v is None or v == "" or v == {}:
+                    return True
+    # Heuristic: detect split-key pattern (consecutive empty values) without AI
+    if _has_consecutive_empty_keys(content):
+        return True
+    for ns in section.get("nested_sections", []):
+        ns_content = ns.get("content")
+        if _has_consecutive_empty_keys(ns_content):
+            return True
+    return False
+
+
+UNCHANGED_SENTINEL = "__UNCHANGED__"
+
+# When a section's JSON payload exceeds this many characters, split into
+# content-only + per-nested-section chunks processed in parallel.
+POST_ANALYSIS_CHUNK_THRESHOLD: int = 15_000
+
+
+def _collect_all_values(d: dict, out: dict | None = None) -> dict:
+    """Collect key→value from *d* and all nested dicts (first occurrence wins).
+
+    Used as a fallback lookup when the AI merges split keys into a new key
+    that doesn't exist in the original — the child ``__UNCHANGED__`` values
+    can still be restored from the flat map of all original values.
+    """
+    if out is None:
+        out = {}
+    for k, v in d.items():
+        if k not in out:
+            out[k] = v
+        if isinstance(v, dict):
+            _collect_all_values(v, out)
+    return out
+
+
+def _restore_unchanged_values(corrected: dict, original: dict) -> None:
+    """Recursively replace __UNCHANGED__ sentinels with original values."""
+    fallback = _collect_all_values(original)
+    _do_restore_unchanged(corrected, original, fallback)
+
+
+def _do_restore_unchanged(corrected: dict, original: dict, fallback: dict) -> None:
+    """Inner recursive restore with a flat fallback lookup."""
+    for key in list(corrected.keys()):
+        val = corrected[key]
+        if val == UNCHANGED_SENTINEL:
+            if key in original:
+                corrected[key] = original[key]
+            elif key in fallback:
+                corrected[key] = fallback[key]
+        elif isinstance(val, dict):
+            orig_val = original.get(key)
+            if isinstance(orig_val, dict):
+                _do_restore_unchanged(val, orig_val, fallback)
+            else:
+                # Key is new (e.g. merged from split keys) — still recurse with fallback
+                _do_restore_unchanged(val, {}, fallback)
+
+
+def _restore_ns_tree(corrected_ns_list: list, orig_ns_list: list) -> None:
+    """Recursively restore __UNCHANGED__ sentinels in a tree of nested sections."""
+    orig_by_name = {ns.get("name"): ns for ns in orig_ns_list if isinstance(ns, dict)}
+    for ns in corrected_ns_list:
+        if not isinstance(ns, dict):
+            continue
+        name = ns.get("name")
+        orig_ns = orig_by_name.get(name, {})
+        if ns.get("content") == UNCHANGED_SENTINEL:
+            ns["content"] = orig_ns.get("content")
+        elif isinstance(ns.get("content"), dict) and isinstance(orig_ns.get("content"), dict):
+            _restore_unchanged_values(ns["content"], orig_ns["content"])
+        if ns.get("labels") == UNCHANGED_SENTINEL:
+            ns["labels"] = orig_ns.get("labels")
+        elif isinstance(ns.get("labels"), dict) and isinstance(orig_ns.get("labels"), dict):
+            _restore_unchanged_values(ns["labels"], orig_ns["labels"])
+        # Recurse into deeper nested_sections
+        if ns.get("nested_sections") == UNCHANGED_SENTINEL:
+            ns["nested_sections"] = orig_ns.get("nested_sections", [])
+        elif isinstance(ns.get("nested_sections"), list):
+            _restore_ns_tree(ns["nested_sections"], orig_ns.get("nested_sections", []))
+
+
+def _restore_unchanged_in_response(corrected: dict, original_section: dict) -> None:
+    """Restore all __UNCHANGED__ sentinels in a post-analysis response."""
+    orig_content = original_section.get("content", {})
+    orig_nested = original_section.get("nested_sections", [])
+    orig_tables = original_section.get("tables", [])
+
+    # Top-level keys that might be __UNCHANGED__
+    if corrected.get("content") == UNCHANGED_SENTINEL:
+        corrected["content"] = orig_content
+    elif isinstance(corrected.get("content"), dict):
+        _restore_unchanged_values(corrected["content"], orig_content)
+
+    if corrected.get("nested_sections") == UNCHANGED_SENTINEL:
+        corrected["nested_sections"] = orig_nested
+    elif isinstance(corrected.get("nested_sections"), list):
+        _restore_ns_tree(corrected["nested_sections"], orig_nested)
+
+    if corrected.get("tables") == UNCHANGED_SENTINEL:
+        corrected["tables"] = orig_tables
+
+
+async def _post_analyse_section(
+    section: dict,
+    pdf_path: Path,
+    prompt_template: str,
+    tracker: TokenTracker,
+) -> dict:
+    """Run post-analysis on a single section. Returns the section (corrected or original)."""
+    section_name = section["name"]
+    start_page = section.get("start_page")
+    end_page = section.get("end_page")
+
+    if not start_page or not end_page:
+        return section
+
+    call_label = f"POST_ANALYSIS[{section_name}]"
+    post_start_time = time.perf_counter()
+
+    # Build section-specific JSON (only content + nested_sections + tables)
+    section_payload = {
+        "content": section.get("content", {}),
+        "nested_sections": section.get("nested_sections", []),
+        "tables": section.get("tables", []),
+    }
+    section_json_str = json.dumps(section_payload, indent=2, ensure_ascii=False)
+
+    # Extract raw text for just this section's pages
+    raw_text = extract_raw_text_for_pages(pdf_path, start_page, end_page)
+
+    # Build prompt (no page images — raw text is sufficient for fixing
+    # nulls/empties and split keys, and skipping images saves significant tokens)
+    prompt = (
+        prompt_template
+        .replace("{section_name}", section_name)
+        .replace("{start_page}", str(start_page))
+        .replace("{end_page}", str(end_page))
+        .replace("{section_json}", section_json_str)
+        .replace("{raw_text}", raw_text)
+    )
+
+    try:
+        raw_response, _usage = await call_ai_api(
+            prompt=prompt,
+            page_images_b64=[],
+            max_tokens=SECTION_MAX_TOKENS,
+            call_label=call_label,
+            tracker=tracker,
+        )
+        corrected = parse_json_response(raw_response, call_label=call_label)
+
+        # Restore __UNCHANGED__ shorthand values before merging
+        _restore_unchanged_in_response(corrected, section)
+
+        changes = corrected.get("changes", [])
+        post_elapsed = time.perf_counter() - post_start_time
+        if changes:
+            logger.info("  %s — %d corrections applied (%.1fs).", section_name, len(changes), post_elapsed)
+        else:
+            logger.info("  %s — no corrections needed (%.1fs).", section_name, post_elapsed)
+
+        # Merge corrected fields back into the section
+        if "content" in corrected:
+            section["content"] = corrected["content"]
+        if "nested_sections" in corrected:
+            section["nested_sections"] = corrected["nested_sections"]
+        # Store change log on the section for the final report
+        if changes:
+            section["post_analysis_changes"] = changes
+
+        return section
+
+    except Exception as exc:
+        logger.warning("  %s — post-analysis failed, keeping original. Error: %s", section_name, exc)
+        return section
+
+
+async def _post_analyse_chunk(
+    chunk_payload: dict,
+    raw_text: str,
+    section_name: str,
+    chunk_label: str,
+    start_page: int,
+    end_page: int,
+    prompt_template: str,
+    tracker: TokenTracker,
+) -> dict | None:
+    """Run post-analysis on a single chunk (content-only or one nested section).
+    Returns the parsed AI response dict, or None on failure."""
+    call_label = f"POST_ANALYSIS[{section_name}/{chunk_label}]"
+    chunk_json_str = json.dumps(chunk_payload, indent=2, ensure_ascii=False)
+
+    prompt = (
+        prompt_template
+        .replace("{section_name}", f"{section_name} — {chunk_label}")
+        .replace("{start_page}", str(start_page))
+        .replace("{end_page}", str(end_page))
+        .replace("{section_json}", chunk_json_str)
+        .replace("{raw_text}", raw_text)
+    )
+
+    try:
+        raw_response, _usage = await call_ai_api(
+            prompt=prompt,
+            page_images_b64=[],
+            max_tokens=SECTION_MAX_TOKENS,
+            call_label=call_label,
+            tracker=tracker,
+        )
+        return parse_json_response(raw_response, call_label=call_label)
+    except Exception as exc:
+        logger.warning("  %s — chunk post-analysis failed: %s", call_label, exc)
+        return None
+
+
+async def _post_analyse_section_chunked(
+    section: dict,
+    pdf_path: Path,
+    prompt_template: str,
+    tracker: TokenTracker,
+) -> dict:
+    """Split a large section into content-only + per-nested-section chunks,
+    process in parallel, and merge results back."""
+    section_name = section["name"]
+    start_page = section.get("start_page")
+    end_page = section.get("end_page")
+    post_start_time = time.perf_counter()
+
+    nested_sections = section.get("nested_sections", [])
+
+    # Determine content-only page range (up to the first nested section's start)
+    first_ns_start = None
+    for ns in nested_sections:
+        ns_start = ns.get("start_page")
+        if ns_start and (first_ns_start is None or ns_start < first_ns_start):
+            first_ns_start = ns_start
+    content_end_page = (first_ns_start - 1) if first_ns_start and first_ns_start > start_page else end_page
+
+    # --- Build chunks ---
+    chunks: list[tuple[dict, str, str, int, int]] = []  # (payload, raw_text, label, sp, ep)
+
+    # Chunk 1: content-only (no nested_sections)
+    content_payload = {
+        "content": section.get("content", {}),
+        "nested_sections": [],
+        "tables": section.get("tables", []),
+    }
+    content_raw_text = extract_raw_text_for_pages(pdf_path, start_page, content_end_page)
+    chunks.append((content_payload, content_raw_text, "content", start_page, content_end_page))
+
+    # One chunk per nested section that has page info
+    for ns in nested_sections:
+        ns_start = ns.get("start_page")
+        ns_end = ns.get("end_page")
+        if not ns_start or not ns_end:
+            continue  # skip nested sections without page range — nothing to validate against
+        ns_payload = {
+            "content": {},
+            "nested_sections": [ns],
+            "tables": [],
+        }
+        ns_raw_text = extract_raw_text_for_pages(pdf_path, ns_start, ns_end)
+        ns_label = ns.get("name", "nested")
+        chunks.append((ns_payload, ns_raw_text, ns_label, ns_start, ns_end))
+
+    logger.info("  %s — splitting into %d chunks for parallel post-analysis.", section_name, len(chunks))
+
+    # Save original section state for __UNCHANGED__ restoration
+    orig_content = section.get("content", {})
+    orig_nested_by_name = {ns.get("name"): ns for ns in nested_sections}
+
+    # --- Run all chunks in parallel ---
+    tasks = [
+        _post_analyse_chunk(
+            chunk_payload=payload,
+            raw_text=raw_text,
+            section_name=section_name,
+            chunk_label=label,
+            start_page=sp,
+            end_page=ep,
+            prompt_template=prompt_template,
+            tracker=tracker,
+        )
+        for payload, raw_text, label, sp, ep in chunks
+    ]
+    results = await asyncio.gather(*tasks)
+
+    # --- Merge results back into section ---
+    all_changes: list[dict] = []
+
+    for (payload, _raw, label, _sp, _ep), result in zip(chunks, results):
+        if result is None:
+            continue
+
+        if label == "content":
+            # Restore __UNCHANGED__ sentinels for content chunk
+            if result.get("content") == UNCHANGED_SENTINEL:
+                result["content"] = orig_content
+            elif isinstance(result.get("content"), dict):
+                _restore_unchanged_values(result["content"], orig_content)
+            if result.get("tables") == UNCHANGED_SENTINEL:
+                result["tables"] = section.get("tables", [])
+
+            if "content" in result and result["content"] != UNCHANGED_SENTINEL:
+                section["content"] = result["content"]
+            if "tables" in result and result["tables"] != UNCHANGED_SENTINEL:
+                section["tables"] = result["tables"]
+        else:
+            # Nested section chunk — merge corrected nested sections back
+            corrected_ns_list = result.get("nested_sections", [])
+            if corrected_ns_list == UNCHANGED_SENTINEL:
+                continue
+            if not isinstance(corrected_ns_list, list):
+                continue
+            for corrected_ns in corrected_ns_list:
+                if not isinstance(corrected_ns, dict):
+                    continue
+                ns_name = corrected_ns.get("name")
+                orig_ns = orig_nested_by_name.get(ns_name, {})
+                # Restore __UNCHANGED__ in nested section (reuse recursive helper)
+                _restore_ns_tree([corrected_ns], [orig_ns] if orig_ns else [])
+                # Update the nested section in the section's list
+                for i, ns in enumerate(section.get("nested_sections", [])):
+                    if ns.get("name") == ns_name:
+                        section["nested_sections"][i] = corrected_ns
+                        break
+
+        changes = result.get("changes", [])
+        all_changes.extend(changes)
+
+    post_elapsed = time.perf_counter() - post_start_time
+    if all_changes:
+        logger.info("  %s — %d corrections applied across %d chunks (%.1fs).",
+                     section_name, len(all_changes), len(chunks), post_elapsed)
+        section["post_analysis_changes"] = all_changes
+    else:
+        logger.info("  %s — no corrections needed across %d chunks (%.1fs).",
+                     section_name, len(chunks), post_elapsed)
+
+    return section
+
+
+async def run_post_json_analysis(
+    pdf_path: Path,
+    output_json: dict,
+    tracker: TokenTracker,
+) -> dict:
+    """
+    Step 6: Run post-analysis on each section in parallel.
+    Fixes nulls/empties and broken key-value pairs per-section.
+    Returns the corrected full JSON.
+    """
+    logger.info("STEP 6 — Post-JSON analysis (per-section, parallel)")
+
+    prompt_template = (PROMPTS_DIR / "POST_JSON_ANALYSIS.txt").read_text(encoding="utf-8")
+
+    sections = output_json.get("sections", [])
+    sections_to_fix = [s for s in sections if _section_needs_post_analysis(s)]
+
+    if not sections_to_fix:
+        logger.info("  No sections need post-analysis.")
+        return output_json
+
+    logger.info("  Running post-analysis on %d sections in parallel.", len(sections_to_fix))
+
+    # Choose single-call vs chunked based on section payload size
+    tasks = []
+    for section in sections_to_fix:
+        section_payload = {
+            "content": section.get("content", {}),
+            "nested_sections": section.get("nested_sections", []),
+            "tables": section.get("tables", []),
+        }
+        payload_size = len(json.dumps(section_payload, ensure_ascii=False))
+        has_paged_nested = any(
+            ns.get("start_page") and ns.get("end_page")
+            for ns in section.get("nested_sections", [])
+        )
+        if payload_size > POST_ANALYSIS_CHUNK_THRESHOLD and has_paged_nested:
+            logger.info("  %s — payload %d chars > threshold, using chunked analysis.",
+                        section["name"], payload_size)
+            tasks.append(_post_analyse_section_chunked(
+                section=section,
+                pdf_path=pdf_path,
+                prompt_template=prompt_template,
+                tracker=tracker,
+            ))
+        else:
+            tasks.append(_post_analyse_section(
+                section=section,
+                pdf_path=pdf_path,
+                prompt_template=prompt_template,
+                tracker=tracker,
+            ))
+    await asyncio.gather(*tasks)
+
+    # Apply final structural cleanup after per-section corrections.
+    _apply_structural_cleanup(output_json)
+
+    # Rebuild key_fields from the corrected sections
+    _rebuild_key_fields(output_json)
+
+    # Collect all post-analysis changes into a top-level report
+    all_changes: list[dict] = []
+    for section in sections:
+        changes = section.pop("post_analysis_changes", [])
+        for change in changes:
+            change["section"] = section["name"]
+        all_changes.extend(changes)
+
+    if all_changes:
+        output_json["post_analysis_notes"] = all_changes
+
+    logger.info("  Post-analysis complete — %d total corrections.", len(all_changes))
+    return output_json
+
+
+def _status_is_not_found(status_value: object) -> bool:
+    """Return True when section status represents a not-found section."""
+    if not isinstance(status_value, str):
+        return False
+    normalized = status_value.strip().lower().replace(" ", "_")
+    return normalized == "not_found"
+
+
+def _is_empty_nested_node(node: dict) -> bool:
+    """Detect nested section entries that only contain empty payload fields."""
+    content = node.get("content")
+    labels = node.get("labels")
+    children = node.get("nested_sections")
+
+    empty_content = content is None or content == "" or content == {}
+    empty_labels = labels in (None, {})
+    empty_children = children in (None, [])
+
+    return empty_content and empty_labels and empty_children
+
+
+def _prune_nested_sections(nested_sections: list[dict]) -> list[dict]:
+    """Recursively prune empty nested section artifacts."""
+    cleaned: list[dict] = []
+    for node in nested_sections:
+        if not isinstance(node, dict):
+            continue
+
+        children = node.get("nested_sections")
+        if isinstance(children, list):
+            pruned_children = _prune_nested_sections(children)
+            if pruned_children:
+                node["nested_sections"] = pruned_children
+            elif "nested_sections" in node:
+                node.pop("nested_sections", None)
+
+        if _is_empty_nested_node(node):
+            continue
+
+        cleaned.append(node)
+
+    return cleaned
+
+
+def _apply_structural_cleanup(output_json: dict) -> None:
+    """
+    Normalize final JSON structure:
+    - remove sections with status not_found,
+    - remove empty nested_sections/tables arrays,
+    - remove empty nested section nodes recursively.
+    """
+    sections = output_json.get("sections", [])
+    if not isinstance(sections, list):
+        return
+
+    kept_sections: list[dict] = []
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+
+        if _status_is_not_found(section.get("status")):
+            continue
+
+        nested = section.get("nested_sections")
+        if isinstance(nested, list):
+            pruned_nested = _prune_nested_sections(nested)
+            if pruned_nested:
+                section["nested_sections"] = pruned_nested
+            else:
+                section.pop("nested_sections", None)
+
+        tables = section.get("tables")
+        if tables == []:
+            section.pop("tables", None)
+
+        kept_sections.append(section)
+
+    output_json["sections"] = kept_sections
+
+
+def _rebuild_key_fields(output_json: dict) -> None:
+    """Rebuild key_fields and validation_summary from the (corrected) sections."""
+    key_fields: list[dict] = []
+
+    for section in output_json.get("sections", []):
+        section_name = section["name"]
+        start_page = section.get("start_page")
+        content = section.get("content", {})
+        if not isinstance(content, dict):
+            continue
+        for label_name, value in content.items():
+            if label_name.startswith("_"):
+                continue
+            # Determine confidence
+            if value is None:
+                confidence = "NULL"
+            elif isinstance(value, dict):
+                confidence = "SKIPPED"
+            else:
+                confidence = "VERIFIED"
+            key_fields.append({
+                "label": label_name,
+                "value": value,
+                "page": start_page,
+                "section": section_name,
+                "confidence": confidence,
+            })
+
+    output_json["key_fields"] = key_fields
+
+    # Update validation summary
+    total_labels = len(key_fields)
+    verified = sum(1 for f in key_fields if f["confidence"] == "VERIFIED")
+    unverified = sum(1 for f in key_fields if f["confidence"] == "UNVERIFIED")
+    null_values = sum(1 for f in key_fields if f["confidence"] == "NULL")
+    skipped = sum(1 for f in key_fields if f["confidence"] == "SKIPPED")
+
+    output_json["document"]["validation_summary"] = {
+        "total_labels": total_labels,
+        "verified": verified,
+        "unverified": unverified,
+        "null_values": null_values,
+        "skipped_nested": skipped,
+        "flagged_for_review": len(output_json.get("validation_report", [])),
+    }
+
+
 def save_output_json(output_json: dict, source_pdf_path: Path) -> Path:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     output_path = OUTPUT_DIR / (source_pdf_path.stem + ".json")
@@ -1707,72 +2342,126 @@ def save_output_json(output_json: dict, source_pdf_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Main orchestration
+# CPU-bound helpers (run in ProcessPoolExecutor to avoid blocking event loop)
 # ---------------------------------------------------------------------------
-def extract_pdf(pdf_path: Path) -> Path:
+def _render_and_detect_sections(pdf_path: Path) -> tuple[list[str], list[SectionBoundary]]:
     """
-    Full 5-step extraction pipeline.
-    Each of the 8 sections is extracted independently then assembled.
+    Perform all CPU-bound PDF work in one shot:
+      1. Section boundary detection (code, no AI)
+      2. Render all pages to base64 images
+    Returns (pages_b64, boundaries).
+    """
+    boundaries = get_section_boundaries(pdf_path)
+    pages_b64 = render_pdf_pages_to_base64(pdf_path)
+    return pages_b64, boundaries
+
+
+# ---------------------------------------------------------------------------
+# Main orchestration — single PDF (async)
+# ---------------------------------------------------------------------------
+async def extract_pdf(
+    pdf_path: Path,
+    executor: ProcessPoolExecutor | None = None,
+) -> Path:
+    """
+    Full 6-step extraction pipeline (async).
+    Sections are extracted in parallel via asyncio.gather.
     """
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF not found: {pdf_path}")
 
+    tracker = TokenTracker()
+
     logger.info("=" * 60)
-    logger.info("Starting extraction v4.0: %s", pdf_path.name)
+    logger.info("Starting extraction v4.1: %s", pdf_path.name)
     logger.info("=" * 60)
 
     start_time = time.perf_counter()
 
-    # ── Step 1: Section boundary detection (code, no AI) ──────────────────
-    logger.info("STEP 1 — Code-based section boundary detection")
-    top_tier_boundaries = get_section_boundaries(pdf_path)
+    # ── Step 1 + 1b: Section detection + page rendering (CPU-bound) ──────
+    step1_start = time.perf_counter()
+    logger.info("STEP 1 — Section boundary detection + page rendering")
+    loop = asyncio.get_running_loop()
+    if executor:
+        pages_b64, top_tier_boundaries = await loop.run_in_executor(
+            executor, _render_and_detect_sections, pdf_path,
+        )
+    else:
+        pages_b64, top_tier_boundaries = _render_and_detect_sections(pdf_path)
+
+    total_pages = len(pages_b64)
 
     found = [b for b in top_tier_boundaries if b.status == "found"]
     missing = [b.canonical_name for b in top_tier_boundaries if b.status == "not_found"]
 
+    step1_elapsed = time.perf_counter() - step1_start
+    logger.info("  STEP 1 completed in %.1fs", step1_elapsed)
     logger.info("  Sections found: %d | Missing: %d", len(found), len(missing))
     for b in found:
         logger.info(
-            "  ✅ %-45s pages %d–%d (%dp)",
+            "  [FOUND]       %-45s pages %d–%d (%dp)",
             b.canonical_name, b.start_page, b.end_page, b.page_count or 0,
         )
     for name in missing:
-        logger.warning("  ❌ %s — NOT FOUND", name)
+        logger.info("  [NOT FOUND]   %s", name)
 
-    # ── Step 1b: Render all pages once ────────────────────────────────────
-    logger.info("STEP 1b — Rendering all pages")
-    pages_b64 = render_pdf_pages_to_base64(pdf_path)
-    total_pages = len(pages_b64)
-
-    # ── Steps 2-4: Extract + validate each section ─────────────────────
-    logger.info("STEPS 2-4 — Extract and validate each section (%d sections)", len(found))
-    section_results: list[dict] = []
-
-    for i, boundary in enumerate(found, start=1):
-        logger.info(
-            "  [%d/%d] Processing section: %s",
-            i, len(found), boundary.canonical_name,
+    # ── Guard: skip PDFs with too many missing sections ───────────────────
+    if len(missing) > MAX_MISSING_SECTIONS:
+        logger.warning(
+            "SKIPPING %s — %d sections not found (threshold: %d)",
+            pdf_path.name, len(missing), MAX_MISSING_SECTIONS,
         )
-        result = extract_section(
+        raise ValueError(
+            f"Too many missing sections ({len(missing)}/{len(top_tier_boundaries)}). "
+            f"Threshold is {MAX_MISSING_SECTIONS}. Skipping extraction."
+        )
+
+    # ── Steps 2-4: Extract + validate all sections in parallel ────────────
+    steps24_start = time.perf_counter()
+    logger.info("STEPS 2-4 — Extract and validate %d sections in parallel", len(found))
+
+    section_tasks = [
+        extract_section(
             pdf_path=pdf_path,
             boundary=boundary,
             pages_b64=pages_b64,
+            tracker=tracker,
         )
-        section_results.append(result)
+        for boundary in found
+    ]
+    section_results = await asyncio.gather(*section_tasks)
+    steps24_elapsed = time.perf_counter() - steps24_start
+    logger.info("  STEPS 2-4 completed in %.1fs", steps24_elapsed)
 
-    # ── Step 5: Assemble final JSON ────────────────────────────────────────
+    # ── Step 5: Assemble final JSON ───────────────────────────────────────
+    step5_start = time.perf_counter()
     logger.info("STEP 5 — Assembling final JSON")
     output_json = assemble_final_json(
         source_file=pdf_path.name,
         total_pages=total_pages,
-        section_results=section_results,
+        section_results=list(section_results),
         top_tier_boundaries=top_tier_boundaries,
     )
+
+    step5_elapsed = time.perf_counter() - step5_start
+    logger.info("  STEP 5 completed in %.1fs", step5_elapsed)
+
+    # ── Step 6: Post-JSON analysis (fix nulls, broken keys) ─────────────
+    step6_start = time.perf_counter()
+    output_json = await run_post_json_analysis(
+        pdf_path=pdf_path,
+        output_json=output_json,
+        tracker=tracker,
+    )
+
+    step6_elapsed = time.perf_counter() - step6_start
+    logger.info("  STEP 6 completed in %.1fs", step6_elapsed)
 
     output_path = save_output_json(output_json, pdf_path)
 
     elapsed = time.perf_counter() - start_time
     val = output_json["document"]["validation_summary"]
+    tokens = tracker.to_dict()
 
     logger.info("=" * 60)
     logger.info("Extraction complete: %s | %.1f seconds", pdf_path.name, elapsed)
@@ -1784,9 +2473,7 @@ def extract_pdf(pdf_path: Path) -> Path:
     logger.info("  Output: %s", output_path.resolve())
     logger.info(
         "  Tokens — Prompt: %d | Completion: %d | Total: %d",
-        token_tracker["prompt_tokens"],
-        token_tracker["completion_tokens"],
-        token_tracker["total_tokens"],
+        tokens["prompt_tokens"], tokens["completion_tokens"], tokens["total_tokens"],
     )
     logger.info("=" * 60)
 
@@ -1794,19 +2481,128 @@ def extract_pdf(pdf_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Batch orchestration — multiple PDFs (async)
+# ---------------------------------------------------------------------------
+async def extract_batch(pdf_paths: list[Path]) -> dict[str, Path | str]:
+    """
+    Process multiple PDFs concurrently.
+    Limits parallelism via MAX_CONCURRENT_PDFS.
+    Returns dict: {filename: output_path_or_error_string}.
+    """
+    logger.info("=" * 60)
+    logger.info("BATCH MODE — %d PDFs, max %d concurrent", len(pdf_paths), MAX_CONCURRENT_PDFS)
+    logger.info("=" * 60)
+
+    batch_start = time.perf_counter()
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_PDFS)
+    results: dict[str, Path | str] = {}
+    section_summary: dict[str, dict] = {}
+
+    # Shared executor for CPU-bound rendering across all PDFs
+    executor = ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 2))
+
+    # ── Pre-scan: detect sections for all PDFs to build summary ───────────
+    logger.info("Pre-scanning all PDFs for section boundaries...")
+    loop = asyncio.get_running_loop()
+    for pdf_path in pdf_paths:
+        try:
+            boundaries = await loop.run_in_executor(
+                executor, get_section_boundaries, pdf_path,
+            )
+            found_names = [b.canonical_name for b in boundaries if b.status == "found"]
+            missing_names = [b.canonical_name for b in boundaries if b.status == "not_found"]
+            section_summary[pdf_path.name] = {"found": found_names, "missing": missing_names}
+        except Exception as exc:
+            logger.error("Pre-scan failed for %s: %s", pdf_path.name, exc)
+            section_summary[pdf_path.name] = {"found": [], "missing": [], "error": str(exc)}
+
+    async def _process_one(pdf_path: Path) -> None:
+        async with semaphore:
+            try:
+                output_path = await extract_pdf(pdf_path, executor=executor)
+                results[pdf_path.name] = output_path
+            except Exception as exc:
+                logger.error("BATCH FAILURE: %s — %s", pdf_path.name, exc)
+                results[pdf_path.name] = f"ERROR: {exc}"
+
+    await asyncio.gather(*[_process_one(p) for p in pdf_paths])
+    executor.shutdown(wait=False)
+
+    elapsed = time.perf_counter() - batch_start
+    succeeded = sum(1 for v in results.values() if isinstance(v, Path))
+    failed = len(results) - succeeded
+
+    # ── Section summary per PDF ───────────────────────────────────────────
+    logger.info("=" * 60)
+    logger.info("BATCH SECTION SUMMARY")
+    logger.info("-" * 60)
+    for name, info in section_summary.items():
+        found_names = info["found"]
+        missing_names = info["missing"]
+        status = "PROCESSED" if name in results and isinstance(results.get(name), Path) else "SKIPPED/FAILED"
+        logger.info("  %s [%s]", name, status)
+        logger.info("    Found   (%d): %s", len(found_names), ", ".join(found_names) or "—")
+        logger.info("    Missing (%d): %s", len(missing_names), ", ".join(missing_names) or "—")
+
+    logger.info("=" * 60)
+    logger.info(
+        "BATCH COMPLETE — %d/%d succeeded, %d failed | %.1f seconds total",
+        succeeded, len(pdf_paths), failed, elapsed,
+    )
+    for name, result in results.items():
+        status = "OK" if isinstance(result, Path) else result
+        logger.info("  %-60s %s", name, status)
+    logger.info("=" * 60)
+
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+def _collect_pdf_paths(args: list[str]) -> list[Path]:
+    """Resolve CLI args into a list of PDF paths (files and/or directories)."""
+    paths: list[Path] = []
+    for arg in args:
+        p = Path(arg)
+        if p.is_dir():
+            paths.extend(sorted(p.glob("*.pdf")))
+        elif p.is_file() and p.suffix.lower() == ".pdf":
+            paths.append(p)
+        else:
+            logger.warning("Skipping non-PDF argument: %s", arg)
+    return paths
+
+
 def main() -> None:
     if len(sys.argv) < 2:
-        print("Usage: python phase4_extract.py <path_to_pdf>")
-        print("Example: python phase4_extract.py test_docs/HISCOX-sample.pdf")
+        print("Usage:")
+        print("  Single PDF:   python phase4_extract.py <path_to_pdf>")
+        print("  Batch mode:   python phase4_extract.py <pdf1> <pdf2> ... <pdfN>")
+        print("  Directory:    python phase4_extract.py <directory_of_pdfs>")
         sys.exit(1)
 
-    pdf_path = Path(sys.argv[1])
+    pdf_paths = _collect_pdf_paths(sys.argv[1:])
+
+    if not pdf_paths:
+        print("No PDF files found in the provided arguments.")
+        sys.exit(1)
+
+    logger.info("Resolved %d PDF(s) to process", len(pdf_paths))
 
     try:
-        output_path = extract_pdf(pdf_path)
-        print(f"\nSuccess. Output: {output_path.resolve()}")
+        if len(pdf_paths) == 1:
+            # Single PDF mode
+            output_path = asyncio.run(extract_pdf(pdf_paths[0]))
+            print(f"\nSuccess. Output: {output_path.resolve()}")
+        else:
+            # Batch mode
+            results = asyncio.run(extract_batch(pdf_paths))
+            succeeded = sum(1 for v in results.values() if isinstance(v, Path))
+            print(f"\nBatch complete: {succeeded}/{len(results)} succeeded.")
+            if succeeded < len(results):
+                sys.exit(2)
+
         sys.exit(0)
     except (ValueError, FileNotFoundError) as exc:
         logger.error("Document failure: %s", exc)

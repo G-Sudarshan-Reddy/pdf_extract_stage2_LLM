@@ -318,6 +318,7 @@ def _is_multiline_label_continuation(
     all_bold_lines: list[BoldLine],
     y_gap_threshold: float = 20.0,
     x_tolerance: float = 5.0,
+    font_size_tolerance: float = 1.5,
 ) -> bool:
     """
     Reject a bold line as a section header if it's the tail end of a multi-line
@@ -325,8 +326,11 @@ def _is_multiline_label_continuation(
     all sit at the same x0 within ~12pt vertical spacing.
 
     Returns True if there is at least one bold line immediately ABOVE `target`
-    at a similar x-position, indicating `target` is a continuation — not a
-    standalone section header.
+    at a similar x-position AND similar font size, indicating `target` is a
+    continuation — not a standalone section header.
+
+    Lines with significantly different font sizes (e.g. 20pt header below an
+    11pt page-header/reference code) are NOT considered continuations.
     """
     for other in all_bold_lines:
         if other is target:
@@ -340,7 +344,10 @@ def _is_multiline_label_continuation(
         # Must be at a similar x-position (same column)
         if abs(other.x0 - target.x0) > x_tolerance:
             continue
-        # Found a bold line right above at the same x → multi-line label
+        # Must be a similar font size — a 20pt line is not a continuation of an 11pt label
+        if abs(other.font_size - target.font_size) > font_size_tolerance:
+            continue
+        # Found a bold line right above at the same x and same size → multi-line label
         return True
     return False
 
