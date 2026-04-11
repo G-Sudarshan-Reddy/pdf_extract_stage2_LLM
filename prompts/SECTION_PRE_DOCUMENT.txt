@@ -15,6 +15,18 @@ WHAT THIS SECTION TYPICALLY CONTAINS:
 - An "Information for Aon Clients" prose section
 - Sub-sections like "Remuneration" and "Taxes" within the Aon Clients section
 
+IMPORTANT — BROKER LAYOUT VARIANTS:
+Not all cover pages follow the Aon layout. Different brokers use different formats:
+- Aon: "Contract of Insurance" header with Insured, Policy Number, Period, Type, Limit
+- Marsh: May use "Market Reform Contract" header with similar fields in different positions
+- Willis / JLT / Guy Carpenter: Other layouts with the same core labels
+- Some cover pages have the broker logo/name at the top and labels below
+
+Regardless of the broker or layout, ALWAYS look for these core cover-page labels:
+Insured, Policy Number, Renewing Policy Number, Period, Type, Limit / Excess of
+If these labels appear ANYWHERE on the cover page(s), extract them — even if the layout
+is unfamiliar. Scan the FULL raw text, not just the first few lines.
+
 EXTRACTION RULES:
 1. Labels are bold, left-aligned, with whitespace below them in the left column
 2. Label values are ALWAYS flat strings — never nested objects

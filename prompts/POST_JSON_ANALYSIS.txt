@@ -35,6 +35,14 @@ For each null/empty value found:
 
 IMPORTANT RULES FOR STEP 1:
 - Check BOTH the "content" object AND "nested_sections" (at ALL nesting levels).
+- SEARCH THOROUGHLY: For each null/empty value, search the ENTIRE raw text, not just
+  the area near the label. Values can appear pages away from their labels, especially
+  in multi-page sections. Use the label text as a search anchor and look for text that
+  follows it in the raw text.
+- LABEL WITHOUT VALUE: If a label key exists in the JSON but has a null value, search the
+  raw text thoroughly for a matching value. Only remove a null-valued label if you are
+  certain it does not exist anywhere in the document text. Prefer keeping a label with null
+  over accidentally deleting a real label.
 - For definition terms in wording sections: the extracted value often contains
   only the CONTINUATION of a definition, missing the opening words. The full
   definition in the PDF typically starts with "means" or "shall mean" after the

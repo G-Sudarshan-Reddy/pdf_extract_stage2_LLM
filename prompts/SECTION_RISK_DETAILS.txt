@@ -41,6 +41,19 @@ LABEL IDENTIFICATION RULES:
 - Almost always ends with ":"
 - Values can span multiple lines AND multiple pages — capture the COMPLETE value as one string
 
+CRITICAL — DO NOT OVER-EXTRACT SUB-ITEMS:
+- Do NOT extract sub-items from WITHIN a label's value as separate top-level labels.
+  For example, if "INTEREST:" has a value containing "Section 1 – Property Damage" and
+  "Section 2 – Business Interruption", do NOT create separate "Section 1" and "Section 2" labels.
+  Keep the entire text as the single value of "INTEREST:".
+- Similarly, if a value contains a list of countries, rig names, properties, or coverage items,
+  that entire list is the VALUE of its parent label — not separate labels.
+- HOWEVER: If the RISK DETAILS section includes a SCHEDULE or POLICY SUMMARY page with its
+  own standalone bold labels (e.g., "Policy Number:", "Territorial Limits:", "Declared Values:"),
+  DO extract those as separate labels — they are real labels, not sub-items of another value.
+  The rule is: if text has bold formatting in the left column with a value in the right column,
+  it IS a label, even if it appears on a schedule page.
+
 CRITICAL — MULTI-PAGE VALUE CONTINUATION:
 A label's value does NOT end at a page break. You MUST continue reading the right-column text
 on the next page(s) until you see the NEXT bold label appear in the LEFT column.

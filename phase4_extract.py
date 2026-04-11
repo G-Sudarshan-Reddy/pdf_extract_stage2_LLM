@@ -449,6 +449,139 @@ def validate_value_against_raw_text(
     return "UNVERIFIED"
 
 
+def _filter_phantom_labels(
+    labels: dict[str, Any],
+    raw_text: str,
+) -> dict[str, Any]:
+    """
+    Remove phantom labels — labels with null/empty values whose label text
+    does not appear in the raw PDF text.  These are over-extraction artifacts
+    where the model created a label entry for text that doesn't exist as a
+    real label in the document.
+
+    Conservative approach: only remove labels that are clearly phantom
+    (long label text not found at all in raw text).  Short labels or labels
+    that could be partial matches are kept.
+    """
+    norm_raw = _normalise_for_check(raw_text)
+    filtered: dict[str, Any] = {}
+    removed_count = 0
+
+    for label_name, value in labels.items():
+        # Keep labels that have actual values
+        if value is not None and value != "" and value != {}:
+            filtered[label_name] = value
+            continue
+
+        # For null/empty values, check if the label text itself exists in the raw text
+        norm_label = _normalise_for_check(label_name)
+        # Remove trailing colon for matching
+        norm_label_stripped = norm_label.rstrip(":")
+
+        # Keep short labels — they are too common to reliably identify as phantom
+        if len(norm_label_stripped) < 8:
+            filtered[label_name] = value
+            continue
+
+        # Check if any significant word from the label appears in raw text
+        # (partial match — more conservative than full-string match)
+        words = [w for w in norm_label_stripped.split() if len(w) >= 4]
+        word_match = any(w in norm_raw for w in words) if words else True
+
+        if norm_label_stripped and (
+            norm_label_stripped in norm_raw or norm_label in norm_raw or word_match
+        ):
+            # Label exists in raw text — keep it (genuinely empty value)
+            filtered[label_name] = value
+        else:
+            removed_count += 1
+            logger.info(
+                "  Removed phantom label '%s' (null value, label not in raw text)",
+                label_name,
+            )
+
+    if removed_count:
+        logger.info("  Filtered out %d phantom label(s)", removed_count)
+    return filtered
+
+
+# ---------------------------------------------------------------------------
+# Code-based wording boundary detection (fallback for unreliable AI value)
+# ---------------------------------------------------------------------------
+
+def _detect_wording_start(pdf_path: Path, start_page: int, end_page: int) -> int | None:
+    """
+    Detect the page where wording clauses begin using PyMuPDF font analysis.
+
+    MRC label-value pages have multiple short, ALL-CAPS, bold lines ending with
+    ':' in the left column (x0 < 200).  Scans pages sequentially from the start
+    and returns the first page that does NOT have ≥2 such labels — i.e. the
+    first page after the consecutive label pages end.
+
+    Returns the wording start page (1-indexed), or None if detection fails.
+    """
+    doc = fitz.open(str(pdf_path))
+
+    try:
+        for pnum in range(start_page, end_page + 1):
+            page = doc[pnum - 1]
+            text_dict = page.get_text("dict")
+            label_count = 0
+
+            for block in text_dict.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    bbox = line.get("bbox", [0, 0, 0, 0])
+                    x0 = bbox[0]
+                    if x0 > 200:  # not in left column
+                        continue
+
+                    spans = line.get("spans", [])
+                    if not spans:
+                        continue
+
+                    text = "".join(s.get("text", "") for s in spans).strip()
+                    if not text or len(text) < 3 or len(text) > 60:
+                        continue
+
+                    # Skip numbered clause sub-headings (wording content, not labels)
+                    if re.match(r"^\d+[\.\)]\s", text):
+                        continue
+
+                    if not text.rstrip().endswith(":"):
+                        continue
+
+                    # Check if all spans are bold
+                    all_bold = all(
+                        s.get("flags", 0) & 16
+                        or any(
+                            b in s.get("font", "").lower()
+                            for b in ("bold", "heavy", "black")
+                        )
+                        for s in spans
+                    )
+                    if not all_bold:
+                        continue
+
+                    # MRC labels are ALL-CAPS — check uppercase ratio
+                    alpha = "".join(c for c in text if c.isalpha())
+                    if alpha and sum(1 for c in alpha if c.isupper()) / len(alpha) >= 0.75:
+                        label_count += 1
+
+            # First page with <2 matching labels = wording boundary
+            if label_count < 2:
+                # Sanity: must be past at least the first page
+                if pnum > start_page and pnum <= end_page:
+                    return pnum
+                # If first page itself fails, keep scanning
+                continue
+    finally:
+        doc.close()
+
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Long nested section extraction — pdfplumber-based (no AI cost)
 # ---------------------------------------------------------------------------
@@ -1526,8 +1659,11 @@ async def extract_section(
         logger.error("  [%s] extraction failed: %s", section_name, exc)
         return _empty_section_result(section_name, start_page, end_page, error=str(exc))
 
+    # Step E-pre — Filter phantom labels (null values whose label doesn't exist in raw text)
+    raw_labels = parsed.get("labels", {})
+    labels = _filter_phantom_labels(raw_labels, raw_text)
+
     # Step E — Validate extracted values against raw text
-    labels = parsed.get("labels", {})
     nested_sections = parsed.get("nested_sections", [])
     tables = parsed.get("tables", [])
     validation_flags: list[dict] = []
@@ -1576,6 +1712,22 @@ async def extract_section(
     # Step F-pre — For RISK DETAILS: call wording extraction function
     if section_name == "RISK DETAILS":
         wording_start = parsed.get("wording_start_page")
+
+        # Validate AI's wording_start_page — fallback to font analysis if unreliable
+        if (
+            not wording_start
+            or not isinstance(wording_start, int)
+            or wording_start < start_page
+            or wording_start >= end_page
+        ):
+            detected = _detect_wording_start(pdf_path, start_page, end_page)
+            if detected:
+                logger.info(
+                    "  AI wording_start_page=%s unreliable — font analysis detected page %d",
+                    wording_start, detected,
+                )
+                wording_start = detected
+
         if wording_start and isinstance(wording_start, int):
             logger.info(
                 "  Wording pages detected at page %d — calling extract_wording_sections()",
@@ -1588,7 +1740,7 @@ async def extract_section(
             )
             nested_sections = [wording_result]
         else:
-            logger.info("  No wording_start_page returned — no wording sections to extract")
+            logger.info("  No wording_start_page found — no wording sections to extract")
             nested_sections = []
 
     # Step F — Enrich long nested sections with pdfplumber extraction

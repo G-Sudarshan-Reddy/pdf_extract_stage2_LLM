@@ -15,12 +15,22 @@ Every value you return MUST appear verbatim or near-verbatim in the RAW TEXT abo
 If you cannot find a value in the raw text, return null.
 Do NOT invent values. The raw text IS the ground truth.
 
-WHAT THIS SECTION CONTAINS:
+WHAT THIS SECTION CONTAINS (varies by document):
 - Introductory prose (submissions provided to re-insurers etc.)
 - SCHEDULE OF PROGRAMME SUB-LIMITS — a nested section containing tables
   - PROPERTY DAMAGE table: item names on left, monetary values on right
   - TIME ELEMENT table: item names on left, monetary values on right
   - PROPERTY DAMAGE AND TIME ELEMENT COMBINED table
+- Attachments to slip / submission references
+- Loss history / claims information
+- Total Insurable Values / Declared Values summaries
+- Any other informational content placed between RISK DETAILS and SECURITY DETAILS
+
+IMPORTANT: Not all INFORMATION sections contain sub-limits tables. Some contain only
+prose text, attachment references, or loss history data. Extract ALL content present —
+do not return an empty result just because the expected table structure is missing.
+If the section contains label-value pairs (e.g., "Total Insurable Values:", "Loss History:"),
+extract them in the top-level "labels" object.
 
 TABLE EXTRACTION RULES:
 - Each row in the table becomes a key-value pair

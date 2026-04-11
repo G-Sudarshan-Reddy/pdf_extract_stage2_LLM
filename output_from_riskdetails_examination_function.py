@@ -55,7 +55,7 @@ logger = logging.getLogger("Phase4Extract")
 DEFAULT_HEADER_HEIGHT: int = 40   # pixels to ignore at top of page (header band)
 DEFAULT_FOOTER_HEIGHT: int = 80   # pixels to ignore at bottom of page (footer band)
 MIN_HEADER_CHARS: int = 3         # minimum chars for a line to be a header
-MAX_HEADER_CHARS: int = 90        # maximum chars — longer lines are prose not headers
+MAX_HEADER_CHARS: int = 120        # maximum chars — longer lines are prose not headers
 MIN_UPPER_RATIO: float = 0.75     # minimum ratio of uppercase alpha chars for H3 detection
 STUB_MIN_CHARS: int = 200         # content shorter than this for 2+ page section = stub
 
@@ -194,7 +194,7 @@ def _build_markdown_document(
 
     with pdfplumber.open(str(pdf_path)) as pdf:
         total_pages = len(pdf.pages)
-        start_p = max(1, start_page) + 1  # Start from the page after label-value pairs end
+        start_p = max(1, start_page)  # start_page is already the first wording page
         end_p = min(end_page, total_pages)
 
         # Pre-pass: detect page-level repeated text (reference markers like "MIR",

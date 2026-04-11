@@ -35,9 +35,23 @@ LABEL EXTRACTION RULES:
 - SIGNING PROVISIONS: long multi-paragraph value — capture as single string
 - WRITTEN LINES: value + following prose — capture all as single string
 
+CRITICAL — UNDERWRITER DATA GOES IN THE ARRAY, NOT AS LABELS:
+- Individual underwriter entries (names, percentages, LIC codes) belong in the
+  "underwriters" array as structured objects, NOT as top-level labels.
+- Do NOT create separate label entries for each underwriter's written line, signed line,
+  or company details. These are part of the SIGNED UNDERWRITERS table structure.
+- HOWEVER: All other section-level labels MUST still be extracted. Common labels include
+  (but are not limited to): ORDER HEREON, BASIS OF WRITTEN LINES, BASIS OF SIGNED LINES,
+  SIGNING PROVISIONS, WRITTEN LINES, SLIP LEADER, BUREAU(X) LEADER(S),
+  CLAIMS AGREEMENT PARTIES, TAXES PAYABLE BY INSURED AND ADMINISTERED BY INSURERS,
+  TAXES PAYABLE BY INSURERS, PREMIUM, REGULATORY RISK LOCATION, SURPLUS LINE BROKER,
+  STATE OF FILING, US CLASSIFICATION, ALLOCATION OF PREMIUM TO CODING, SECTION CONDITIONS,
+  DECLARED VALUES, UMR, and any other bold label in the left column with a value.
+- Extract ALL bold labels you find — do not limit yourself to the list above.
+
 SIGNED UNDERWRITERS TABLE:
 Extract each underwriter as an entry in an array.
-Each entry: {name, written_line_pct, signed_line_pct, company, lic_code, reference, risk_codes, agreed_on, bound_status}
+Each entry: {name, signed_line%, company, lic_code, risk_codes: {"TO": <...>, "WL": <...>, "CZ": <...>}, agreed_on, bound_status}
 
 SETTLEMENT INFORMATION:
 Extract as a nested section with its own labels:
