@@ -1,0 +1,22 @@
+storage account: stproaipdfextractdev
+container: pdf-reviewed
+path1: pdf-reviewed/split-output/key-detail-files
+path2: pdf-reviewed/retry-output/key-detail-files
+output_container: pdf-json-output
+
+1. Part 1 pdfs will land in the path1 (pdf-reviewed/split-output/key-detail-files) or path2 (pdf-reviewed/retry-output/key-detail-files)
+2. Event Based or Queue based trigger will happen which call the container app after 5mins of the trigger
+3. Container app will process all the PDFs but 20pdfs parallel
+4. Successfull Scenario:
+    1. JSONs created will be stored in output_container (pdf-json-output)
+    2. Successfully processed PDF will be moved to "pdf-reviewed/json-processed-pdf" directory
+    3. Logs will be created and stored in the log table
+    4. deadletter-event will be stored
+5. Unsuccesfll Scenario:
+    1. Unsuccesfull PDF will be moved to "pdf-reviewed/json-unprocessed-pdf" directory
+    2. Logs with the reason for not producing a json also will be stored in the log table
+    3. deadletter-event will be stored
+
+Requirements:
+1. Event or Queue trigger needs to be created and configured
+2. Container app needs to be created and configured

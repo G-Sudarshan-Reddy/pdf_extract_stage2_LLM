@@ -1,0 +1,15 @@
+.venv/
+.env
+.git/
+__pycache__/
+*.pyc
+test_docs/
+output/
+output_GPT4.1_model/
+output_GPT5.4_model/
+Brainstorm/
+docs/
+*.md
+!requirements.txt
+.dockerignore
+Dockerfile
