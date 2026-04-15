@@ -387,6 +387,17 @@ AZURE_AI_API_KEY=""                  # Local dev only — prod uses Key Vault
 - **MEDIUM**: `.env.template` — Removed leftover CLI commands, added `HEALTH_STALE_SECONDS` and `MAX_BATCH_SIZE`
 - **Next**: Rebuild image as `:v4` via `az acr build --registry crproaipdfextract --image proai-pdf-extract-json:v4 .`
 
+### Step 7c: Duplicate Processing & Performance Fix ✅ COMPLETE (2026-04-15)
+Fixed 192-vs-101 duplicate processing and ~60min slow performance for 101 PDFs.
+- **Root cause 1**: `move_to_success()`/`move_to_failure()` create blobs in `pdf-reviewed/json-processed-pdf/` → Event Grid fires again → duplicate queue messages → reprocessing
+- **Root cause 2**: `MAX_CONCURRENT_API_CALLS=20` bottleneck — 20 PDFs × 8 sections = 160 calls competing for 20 slots
+- **CRITICAL**: Event Grid subscription — add `StringNotContains` advanced filter for `json-processed-pdf` and `json-unprocessed-pdf` (see `docs/AZURE_DEPLOYMENT.md` Step 7a)
+- **HIGH**: `queue_trigger.py` — Added `SKIP_PREFIXES` filter in `_parse_message()` (defense-in-depth)
+- **HIGH**: `app.py` — Added prefix filter in `process_batch()` before download loop (final safety net)
+- **CONFIG**: `MAX_CONCURRENT_API_CALLS=60` (env var, was 20) — allows 7-8 PDFs to fully parallelize
+- **CONFIG**: `QUEUE_BATCH_WINDOW_SECONDS=60` (env var, was 300) — reduces idle wait time
+- **Next**: Update Event Grid filter (Azure CLI), rebuild image as `:v5`, update env vars on Container App
+
 ### Step 8: Table Storage Logging (Deferred)
 - Per-PDF status logging to Azure Table Storage
 - Fields TBD — placeholder for now

@@ -18,6 +18,7 @@ import signal
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -66,6 +67,7 @@ from phase4_extract import extract_pdf
 # ── Configuration ────────────────────────────────────────────────────────────
 
 MAX_CONCURRENT_PDFS = int(os.getenv("MAX_CONCURRENT_PDFS", "20"))
+RENDER_MAX_WORKERS = int(os.getenv("RENDER_MAX_WORKERS", str(min(4, os.cpu_count() or 2))))
 HEALTH_FILE = Path("/tmp/phase4_health")
 HEALTH_STALE_SECONDS = int(os.getenv("HEALTH_STALE_SECONDS", "900"))  # 15 min
 
@@ -158,20 +160,32 @@ async def process_batch(messages: list[QueueMessage]) -> None:
     success_count = 0
     failure_count = 0
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_PDFS)
+    executor = ProcessPoolExecutor(max_workers=RENDER_MAX_WORKERS)
 
     logger.info("=" * 60)
     logger.info("PROCESSING BATCH: %d PDFs", len(messages))
     logger.info("=" * 60)
 
-    # ── Step 1: Download all PDFs from blob ──────────────────────────────
-    download_tasks: list[tuple[Path, QueueMessage, str]] = []  # (local_path, msg, blob_path)
+    # ── Filter out post-processing paths (defense-in-depth) ────────────
+    _SKIP_PREFIXES = ("json-processed-pdf/", "json-unprocessed-pdf/")
+    original_count = len(messages)
+    messages = [m for m in messages if not any(m.blob_path.startswith(p) for p in _SKIP_PREFIXES)]
+    if len(messages) < original_count:
+        logger.warning("Filtered %d post-processing messages from batch", original_count - len(messages))
 
-    for msg in messages:
+    # ── Step 1: Download all PDFs from blob (parallel) ────────────────────
+    download_start = time.perf_counter()
+    download_tasks: list[tuple[Path, QueueMessage, str]] = []  # (local_path, msg, blob_path)
+    loop = asyncio.get_running_loop()
+
+    async def _download_one(msg: QueueMessage) -> tuple[Path, QueueMessage, str] | None:
         try:
             queue_listener.extend_visibility(msg)
-            local_path = blob_io.download_pdf(msg.blob_path, temp_dir=temp_dir)
-            download_tasks.append((local_path, msg, msg.blob_path))
+            local_path = await loop.run_in_executor(
+                None, blob_io.download_pdf, msg.blob_path, temp_dir,
+            )
             logger.info("Downloaded: %s", local_path.name)
+            return (local_path, msg, msg.blob_path)
         except Exception as e:
             logger.error("Failed to download %s: %s", msg.blob_path, e)
             try:
@@ -179,6 +193,13 @@ async def process_batch(messages: list[QueueMessage]) -> None:
             except Exception as move_err:
                 logger.error("Failed to move %s to failure: %s", msg.blob_path, move_err)
             queue_listener.delete_message(msg)
+            return None
+
+    results = await asyncio.gather(*[_download_one(m) for m in messages])
+    download_tasks = [r for r in results if r is not None]
+
+    download_elapsed = time.perf_counter() - download_start
+    logger.info("STAGE download: %d PDFs in %.1fs", len(download_tasks), download_elapsed)
 
     if not download_tasks:
         logger.warning("No PDFs downloaded — batch empty")
@@ -186,6 +207,7 @@ async def process_batch(messages: list[QueueMessage]) -> None:
 
     logger.info("Running extraction on %d PDFs (uploading results as each completes)...", len(download_tasks))
 
+    extract_start = time.perf_counter()
     # ── Step 2: Extract + upload each PDF independently ──────────────────
     async def _process_one(local_path: Path, msg: QueueMessage, source_blob_path: str) -> None:
         nonlocal success_count, failure_count
@@ -200,7 +222,7 @@ async def process_batch(messages: list[QueueMessage]) -> None:
 
             try:
                 # Extract
-                output_path = await extract_pdf(local_path)
+                output_path = await extract_pdf(local_path, executor=executor)
 
                 # Upload JSON immediately
                 json_blob_name = output_path.name
@@ -228,9 +250,12 @@ async def process_batch(messages: list[QueueMessage]) -> None:
                 except Exception:
                     pass
 
-    await asyncio.gather(*[
-        _process_one(lp, msg, bp) for lp, msg, bp in download_tasks
-    ])
+    try:
+        await asyncio.gather(*[
+            _process_one(lp, msg, bp) for lp, msg, bp in download_tasks
+        ])
+    finally:
+        executor.shutdown(wait=False)
 
     # ── Cleanup temp dir ─────────────────────────────────────────────────
     try:
@@ -238,12 +263,18 @@ async def process_batch(messages: list[QueueMessage]) -> None:
     except OSError:
         pass
 
+    extract_elapsed = time.perf_counter() - extract_start
     elapsed = time.perf_counter() - batch_start
     _stats.record_batch(success_count, failure_count)
     logger.info("=" * 60)
     logger.info(
-        "BATCH COMPLETE: %d success, %d failed, %.1fs elapsed",
-        success_count, failure_count, elapsed,
+        "STAGE extraction: %d PDFs in %.1fs (%.1fs avg)",
+        len(download_tasks), extract_elapsed,
+        extract_elapsed / max(len(download_tasks), 1),
+    )
+    logger.info(
+        "BATCH COMPLETE: %d success, %d failed, %.1fs elapsed (download %.1fs + extraction %.1fs)",
+        success_count, failure_count, elapsed, download_elapsed, extract_elapsed,
     )
     _stats.log_summary()
     logger.info("=" * 60)
@@ -295,19 +326,23 @@ async def run_local_mode(pdf_dir: str) -> None:
 
     results: dict[str, Path | str] = {}
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_PDFS)
+    executor = ProcessPoolExecutor(max_workers=RENDER_MAX_WORKERS)
     local_start = time.perf_counter()
 
     async def _process_one(pdf_path: Path) -> None:
         async with semaphore:
             try:
-                output_path = await extract_pdf(pdf_path)
+                output_path = await extract_pdf(pdf_path, executor=executor)
                 results[pdf_path.name] = output_path
                 logger.info("  %s — OK -> %s", pdf_path.name, output_path.name)
             except Exception as exc:
                 results[pdf_path.name] = f"ERROR: {exc}"
                 logger.error("  %s — FAIL: %s", pdf_path.name, exc)
 
-    await asyncio.gather(*[_process_one(p) for p in pdf_files])
+    try:
+        await asyncio.gather(*[_process_one(p) for p in pdf_files])
+    finally:
+        executor.shutdown(wait=False)
 
     elapsed = time.perf_counter() - local_start
     total = len(results)

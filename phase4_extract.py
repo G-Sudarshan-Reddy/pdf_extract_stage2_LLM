@@ -75,7 +75,7 @@ AZURE_AI_ENDPOINT: str = os.getenv("AZURE_AI_ENDPOINT", "")
 AZURE_AI_MODEL_NAME: str = os.getenv("AZURE_AI_MODEL_NAME", "")
 AZURE_AI_API_KEY: str = os.getenv("AZURE_AI_API_KEY", "")
 
-RENDER_DPI: int = 200
+RENDER_DPI: int = int(os.getenv("RENDER_DPI", "200"))
 SECTION_MAX_TOKENS: int = 16000
 API_RETRY_COUNT: int = 3
 API_RETRY_DELAY_SECONDS: int = 5

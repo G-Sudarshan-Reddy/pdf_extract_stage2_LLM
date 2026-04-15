@@ -102,6 +102,7 @@ SECTION_PATTERNS: list[tuple[str, list[str]]] = [
         [
             r"^(?:\d+[\.\s]+)?risk\s+details$",
             r"^(?:\d+[\.\s]+)?risk\s+details\s*\(schedule\)$",
+            r"^section\b.*\brisk\s+details$",
         ],
     ),
     (
@@ -109,12 +110,14 @@ SECTION_PATTERNS: list[tuple[str, list[str]]] = [
         [
             r"^(?:\d+[\.\s]+)?information$",
             r"^(?:\d+[\.\s]+)?information\s*section$",
+            r"^section\b.*\binformation$",
         ],
     ),
     (
         "SECURITY DETAILS",
         [
             r"^(?:\d+[\.\s]+)?security\s+details$",
+            r"^section\b.*\bsecurity\s+details$",
         ],
     ),
     (
@@ -124,6 +127,8 @@ SECTION_PATTERNS: list[tuple[str, list[str]]] = [
             r"^(?:\d+[\.\s]+)?subscription\s+agreement$",
             r"^contract\s+administration\s+and\s+advisory\s+sections$",
             r"^subscription\s+agreement\s+section$",
+            r"^section\b.*\bcontract\s+administration\s+and\s+advisory\s+sections$",
+            r"^section\b.*\bsubscription\s+agreement$",
         ],
     ),
     (
@@ -131,13 +136,17 @@ SECTION_PATTERNS: list[tuple[str, list[str]]] = [
         [
             r"^(?:\d+[\.\s]+)?fiscal\s+and\s+regulatory$",
             r"^(?:\d+[\.\s]+)?fiscal\s+and\s+regulatory\s+section$",
+            r"^section\b.*\bfiscal\s+and\s+regulatory$",
+            r"^section\b.*\bfiscal\s+and\s+regulatory\s+section$",
         ],
     ),
     (
         "BROKER REMUNERATION AND DEDUCTIONS",
         [
-            r"^(?:\d+[\.\s]+)?broker\s+remuneration\s+and\s+deductions$",
+            r"^(?:\d+[\.\s]+)?broker\s+remuneration\s+(and\s+)?deductions$",
             r"^(?:\d+[\.\s]+)?broker\s+remuneration\s+&\s+deductions$",
+            r"^section\b.*\bbroker\s+remuneration\s+(and\s+)?deductions(\s+section)?$",
+            r"^section\b.*\bbroker\s+remuneration\s+&amp;\s+deductions(\s+section)?$",
         ],
     ),
         (
@@ -269,7 +278,7 @@ def _is_bold(font_name: str, font_flags: int) -> bool:
     name_lower = font_name.lower()
     return any(
         indicator in name_lower
-        for indicator in ["bold", "heavy", "black", "semibold", "demibold"]
+        for indicator in ["bold", "heavy", "black", "semibold", "demibold", "medium"]
     )
 
 
@@ -401,16 +410,25 @@ def find_section_pages(
 
     found: dict[str, Optional[int]] = {name: None for name, _ in SECTION_PATTERNS}
 
-    # Two-pass approach: strict threshold first, relaxed fallback for misses
-    for font_tolerance in (0.1, 2.0):
+    # Three-pass approach: strict threshold first, relaxed fallback, then
+    # absolute-minimum pass for pages where logo/header text inflates max size.
+    for font_tolerance in (0.1, 2.0, None):
         for page_num in range(1, total_pages + 1):
             bold_lines = bold_lines_per_page.get(page_num, [])
             all_bold_on_page = all_bold_per_page.get(page_num, [])
             page_max_font_size = max((line.font_size for line in bold_lines), default=0.0)
-            candidate_lines = [
-                line for line in bold_lines
-                if line.font_size >= 9.0 and line.font_size >= page_max_font_size - font_tolerance
-            ]
+            if font_tolerance is None:
+                # Third pass: accept any bold line >= 9pt (handles pages with
+                # large logo/decorative text that inflates page_max_font_size)
+                candidate_lines = [
+                    line for line in bold_lines
+                    if line.font_size >= 9.0
+                ]
+            else:
+                candidate_lines = [
+                    line for line in bold_lines
+                    if line.font_size >= 9.0 and line.font_size >= page_max_font_size - font_tolerance
+                ]
             candidate_lines_lower = [_normalise_for_match(line.text) for line in candidate_lines]
 
             for canonical_name, patterns in SECTION_PATTERNS:
@@ -544,10 +562,57 @@ def build_section_boundaries(
             page_count=page_count,
         ))
 
+    # ── POST_DOCUMENT fallback: infer from BROKER REMUNERATION ──────────
+    # Domain rule: BROKER REMUNERATION AND DEDUCTIONS is always exactly 1 page.
+    # If POST DOCUMENT was NOT detected by regex but BROKER REMUNERATION was,
+    # and BROKER REMUNERATION currently spans > 1 page, and SECURITY DETAILS
+    # appears above it, then everything after BROKER REMUNERATION's first page
+    # is POST_DOCUMENT content.
+    post_doc_inferred = False
+    if found.get("POST DOCUMENT") is None:
+        broker_boundary = next(
+            (b for b in boundaries if b.canonical_name == "BROKER REMUNERATION AND DEDUCTIONS" and b.status == "found"),
+            None,
+        )
+        security_boundary = next(
+            (b for b in boundaries if b.canonical_name == "SECURITY DETAILS" and b.status == "found"),
+            None,
+        )
+        if (
+            broker_boundary is not None
+            and security_boundary is not None
+            and broker_boundary.page_count is not None
+            and broker_boundary.page_count > 1
+            and security_boundary.start_page < broker_boundary.start_page
+        ):
+            old_end = broker_boundary.end_page
+            broker_boundary.end_page = broker_boundary.start_page
+            broker_boundary.page_count = 1
+
+            post_start = broker_boundary.start_page + 1
+            boundaries.append(SectionBoundary(
+                canonical_name="POST_DOCUMENT",
+                matched_text="(inferred — pages after BROKER REMUNERATION)",
+                start_page=post_start,
+                end_page=total_pages,
+                status="found",
+                page_count=total_pages - post_start + 1,
+            ))
+            post_doc_inferred = True
+            logger.info(
+                "POST_DOCUMENT inferred: BROKER REMUNERATION trimmed to page %d, "
+                "POST_DOCUMENT = pages %d–%d (was BROKER %d–%d).",
+                broker_boundary.start_page, post_start, total_pages,
+                broker_boundary.start_page, old_end,
+            )
+
     # Flag missing sections
     found_names = {name for name, _ in found_sections}
     for canonical_name in section_order:
         if canonical_name not in found_names:
+            # Skip POST DOCUMENT if we already inferred it above
+            if canonical_name == "POST DOCUMENT" and post_doc_inferred:
+                continue
             logger.warning("Section NOT FOUND: '%s'", canonical_name)
             boundaries.append(SectionBoundary(
                 canonical_name=canonical_name,
@@ -558,8 +623,8 @@ def build_section_boundaries(
                 page_count=None,
             ))
 
-    # POST_DOCUMENT
-    if found_sections:
+    # POST_DOCUMENT (regex-detected or pages remaining after last section)
+    if found_sections and not post_doc_inferred:
         last_end = boundaries[-1].end_page or total_pages
         # Find the last found section's end_page
         found_boundaries = [b for b in boundaries if b.status == "found" and b.canonical_name != "PRE_DOCUMENT"]
@@ -656,12 +721,12 @@ def print_terminal_summary(
     for b in boundaries:
         if b.status == "found":
             print(
-                f"  ✅  {b.canonical_name:<45} "
-                f"pp {b.start_page:>3}–{b.end_page:<3}  "
+                f"  [OK]  {b.canonical_name:<45} "
+                f"pp {b.start_page:>3}-{b.end_page:<3}  "
                 f"({b.page_count}p)"
             )
         else:
-            print(f"  ❌  {b.canonical_name:<45} NOT FOUND")
+            print(f"  [--]  {b.canonical_name:<45} NOT FOUND")
     print("=" * 65 + "\n")
 
 

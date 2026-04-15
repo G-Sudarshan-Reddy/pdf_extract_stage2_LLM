@@ -334,6 +334,59 @@ Create an Event Grid subscription so new PDFs auto-trigger processing:
 
 ---
 
+## Step 7a: Event Grid Advanced Filter (Prevent Duplicate Processing)
+
+**Why this is needed**: When a PDF is successfully processed, `move_to_success()` copies it to `json-processed-pdf/` inside the same `pdf-reviewed` container. This blob creation triggers Event Grid again, creating a duplicate queue message that causes the PDF to be reprocessed. The same applies to `move_to_failure()` → `json-unprocessed-pdf/`.
+
+### Option A: Azure CLI (Recommended)
+
+```bash
+# 1. Check current subscription settings
+az eventgrid event-subscription show \
+  --name pdf-reviewed-to-queue \
+  --source-resource-id "/subscriptions/<SUB_ID>/resourceGroups/rg-proai-pdfextract-dev/providers/Microsoft.Storage/storageAccounts/stproaipdfextractdev" \
+  --output yaml
+
+# 2. Add advanced filter to exclude post-processing paths
+az eventgrid event-subscription update \
+  --name pdf-reviewed-to-queue \
+  --source-resource-id "/subscriptions/<SUB_ID>/resourceGroups/rg-proai-pdfextract-dev/providers/Microsoft.Storage/storageAccounts/stproaipdfextractdev" \
+  --advanced-filter subject StringNotContains "json-processed-pdf" "json-unprocessed-pdf" \
+  --subject-ends-with ".pdf"
+
+# 3. Verify the filter was applied
+az eventgrid event-subscription show \
+  --name pdf-reviewed-to-queue \
+  --source-resource-id "/subscriptions/<SUB_ID>/resourceGroups/rg-proai-pdfextract-dev/providers/Microsoft.Storage/storageAccounts/stproaipdfextractdev" \
+  --query "filter" --output yaml
+```
+
+Replace `<SUB_ID>` with your Azure subscription ID.
+
+### Option B: Azure Portal
+
+1. Go to **Storage Account** (`stproaipdfextractdev`) → **Events** → click `pdf-reviewed-to-queue`
+2. Go to **Filters** tab
+3. Under **Advanced Filters**, click **Add new filter**:
+
+| Key | Operator | Value |
+|---|---|---|
+| `subject` | **String does not contain** | `json-processed-pdf` |
+
+4. Click **Add new filter** again:
+
+| Key | Operator | Value |
+|---|---|---|
+| `subject` | **String does not contain** | `json-unprocessed-pdf` |
+
+5. Click **Save**
+
+### Defense-in-depth
+
+The code also filters these paths in `queue_trigger.py` (`SKIP_PREFIXES`) and `app.py` (`process_batch`), so even if the Event Grid filter is misconfigured, duplicates are caught at the application layer.
+
+---
+
 ## Test the Existing ones without upload
 
 # In Cloud Shell — copy each blob to itself to trigger a new "created" event
@@ -390,16 +443,12 @@ Compress-Archive -Path `
 "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\phase4_extract.py",`
 "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\pdf_section_finder.py",`
 "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\output_from_riskdetails_examination_function.py" `
--DestinationPath "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\build_2.zip" -Force
+-DestinationPath "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\build_5.zip" -Force
 
 # Add prompts folder
 Compress-Archive -Path "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\prompts" `
--Update -DestinationPath "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\build_2.zip"
+-Update -DestinationPath "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\build_5.zip"
 
-
-# Add prompts folder separately
-Compress-Archive -Path "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\prompts" -Update -DestinationPath "C:\Users\SGOPAL\Documents\ProAI-PdfExtract\Phase 4\build_2.zip"
- 
 # Upload to Blob container
 
 ```bash
@@ -417,9 +466,9 @@ mkdir -p ~/pdf-extract-build && cd ~/pdf-extract-build
 az storage blob download \
   --account-name stproaipdfextractdev \
   --container-name build-artifacts \
-  --name build_2.zip \
-  --file build_2.zip
-unzip -o build_2.zip
+  --name build_5.zip \
+  --file build_5.zip
+unzip -o build_5.zip
 
 ls -R ~/pdf-extract-build
 
@@ -427,14 +476,14 @@ ls -R ~/pdf-extract-build
 # In Azure Cloud Shell (after uploading updated files):
 az acr build \
   --registry crproaipdfextract \
-  --image proai-pdf-extract-json:v4 \
+  --image proai-pdf-extract-json:v7 \
   .
 
 # Update the Container App to use new image:
 az containerapp update \
   --name ca-proai-pdfextract-dev \
   --resource-group rg-proai-pdfextract-dev \
-  --image crproaipdfextract.azurecr.io/proai-pdf-extract-json:v4
+  --image crproaipdfextract.azurecr.io/proai-pdf-extract-json:v7
 
 ```
 

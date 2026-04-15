@@ -34,6 +34,9 @@ POLL_INTERVAL_SECONDS = 10  # How often to check for new messages
 MAX_MESSAGES_PER_POLL = 32  # Max messages per receive call
 MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "100"))  # Cap total batch size
 
+# Blob path prefixes to SKIP — these are post-processing destinations, not input
+SKIP_PREFIXES = ("json-processed-pdf/", "json-unprocessed-pdf/")
+
 
 @dataclass
 class QueueMessage:
@@ -123,6 +126,11 @@ class QueueListener:
 
             if not blob_path:
                 logger.warning("Could not extract blob_path from message: %s", raw_msg.id)
+                return None
+
+            # Skip blobs in post-processing folders (defense-in-depth)
+            if any(blob_path.startswith(p) for p in SKIP_PREFIXES):
+                logger.info("Skipping post-processing path: %s", blob_path)
                 return None
 
             return QueueMessage(
